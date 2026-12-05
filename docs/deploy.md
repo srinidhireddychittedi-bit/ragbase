@@ -115,5 +115,6 @@ exposing them to the internet.
   reading them. The UI's own limit is `maxUploadSize` in `.streamlit/config.toml`
   (or `STREAMLIT_SERVER_MAX_UPLOAD_SIZE`); keep the two in step.
 - **Health checks**: the UI serves `/_stcore/health`, the API `/health` (which also
-  checks the database and the vector store). The image's `HEALTHCHECK` uses
-  `RAGBASE_HEALTHCHECK_URL`, which docker-compose points at the right one.
+  checks the database and the vector store). The image's `HEALTHCHECK`
+  (`python -m ragbase.healthcheck`) passes if either answers, so the same image works
+  for both; set `RAGBASE_HEALTHCHECK_URL` to check one specific URL.

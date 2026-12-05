@@ -71,12 +71,14 @@ jobs:
             | grep -i "x-request-id: ci-check"
           docker logs api 2>&1 | tail -n 5
           docker logs api 2>&1 | grep '"request_id": "ci-check"'
-      - name: UI container becomes healthy
+      - name: Both containers report healthy
         run: |
           docker run -d --name ui -p 8501:8501 ragbase:ci
-          for i in $(seq 60); do
-            status=$(docker inspect --format '{{.State.Health.Status}}' ui)
-            [ "$status" = healthy ] && break
-            sleep 3
+          for name in api ui; do
+            for i in $(seq 60); do
+              [ "$(docker inspect --format '{{.State.Health.Status}}' $name)" = healthy ] && break
+              sleep 3
+            done
+            echo "$name: $(docker inspect --format '{{.State.Health.Status}}' $name)"
+            docker inspect --format '{{.State.Health.Status}}' $name | grep -x healthy
           done
-          docker inspect --format '{{.State.Health.Status}}' ui | grep -x healthy

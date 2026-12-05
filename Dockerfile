@@ -30,7 +30,7 @@ ENV PATH=/opt/venv/bin:$PATH \
     PYTHONDONTWRITEBYTECODE=1 \
     RAGBASE_DATA_DIR=/data \
     RAGBASE_LOG_FORMAT=json \
-    RAGBASE_HEALTHCHECK_URL=http://127.0.0.1:8501/_stcore/health
+    HF_HUB_DISABLE_PROGRESS_BARS=1
 WORKDIR /app
 COPY --chown=ragbase:ragbase app.py ./
 COPY --chown=ragbase:ragbase .streamlit ./.streamlit
@@ -38,7 +38,7 @@ USER ragbase
 # Uploads, the SQLite database, the on-disk index and downloaded models.
 VOLUME ["/data"]
 EXPOSE 8501 8000
-# The API container overrides RAGBASE_HEALTHCHECK_URL with its /health endpoint.
+# Passes when the UI or the API (whichever this container runs) answers its health URL.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
-    CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen(os.environ['RAGBASE_HEALTHCHECK_URL'], timeout=4)"]
+    CMD ["python", "-m", "ragbase.healthcheck"]
 CMD ["streamlit", "run", "app.py", "--server.address=0.0.0.0", "--server.port=8501", "--server.headless=true"]
