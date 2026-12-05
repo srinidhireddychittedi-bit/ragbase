@@ -208,15 +208,41 @@ query retrieved are stored in a link table rather than a JSON list, so "most-ask
 documents" is a plain join that works the same on SQLite and Postgres. Tables are created
 on startup; a deployment that changes the schema over time should add Alembic migrations.
 
+## Evaluation
+
+Retrieval on the bundled benchmark ([`evals/`](evals/README.md)): 30 answerable questions
+over 10 fictional documents (40 chunks), 6 of which are distractors with near-miss facts.
+A passage is relevant if it contains the question's evidence phrase. The app sends the
+top 4 passages to the LLM.
+
+| Retrieval mode | hit@1 | hit@4 | recall@4 | MRR | NDCG@4 | p50 latency |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BM25 only | 0.700 | 0.967 | 0.967 | 0.792 | 0.835 | <0.1 ms |
+| Vector only | 0.667 | 0.967 | 0.967 | 0.799 | 0.839 | 4 ms |
+| Hybrid (RRF) | 0.733 | 0.967 | 0.967 | 0.840 | 0.869 | 4 ms |
+| **Hybrid + rerank (default)** | 0.767 | **1.000** | **1.000** | 0.861 | 0.898 | 96 ms |
+
+Hybrid search puts the right passage first more often than either method alone, and
+reranking moves every question's evidence into the top 4. Vector + rerank scored about
+the same (MRR 0.878): with 30 questions, one question is worth 3.3 points. Full results:
+[`evals/results/retrieval.md`](evals/results/retrieval.md). CI fails if the default
+pipeline's recall@4 drops below 0.9.
+
+Answer quality (correctness, faithfulness, citation validity, refusals, latency, tokens)
+is measured by `python -m evals.run_eval --generation` with the configured LLM. Those
+numbers will be published here once they have been run against a real model.
+
 ## Development
 
 ```sh
 pip install -e ".[dev]"
 pytest
 ruff check . && ruff format --check .
+python -m evals.run_eval      # retrieval benchmark (downloads the local models once)
 ```
 
-CI runs the same checks on Python 3.11–3.13 for every push and pull request.
+CI runs the same checks on Python 3.11–3.13 for every push and pull request, plus the
+retrieval benchmark with a quality threshold.
 
 ## Tech stack
 
