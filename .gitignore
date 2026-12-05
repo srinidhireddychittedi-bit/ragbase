@@ -170,3 +170,6 @@ tmp
 *.db
 *.db-wal
 *.db-shm
+
+# Real-document benchmark PDFs (downloaded by evals/real/download.py)
+evals/real/pdfs/

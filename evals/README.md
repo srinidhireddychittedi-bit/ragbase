@@ -6,9 +6,13 @@ A small, reproducible benchmark for RagBase's retrieval and answers.
 pip install -e ".[dev]"                     # reportlab generates the corpus
 python -m evals.run_eval                    # retrieval only: local models, no LLM
 python -m evals.run_eval --generation       # also answer and grade with the configured LLM
+python -m evals.run_eval --dataset real     # 10 real public PDFs instead (see real/)
 ```
 
-Results are written to [`results/`](results/) as JSON (every question) and Markdown.
+Results are written to `results/<dataset>/` as JSON (every question) and Markdown.
+There are two datasets: `fictional` (below, the default and the CI gate) and `real`
+([`real/`](real/README.md): papers, NIST standards and an FAA manual, downloaded on first
+use).
 
 ## Data
 

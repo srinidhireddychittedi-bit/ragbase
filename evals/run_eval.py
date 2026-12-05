@@ -1,13 +1,16 @@
-"""Evaluate RagBase on the bundled corpus and question set.
+"""Evaluate RagBase on a benchmark: a corpus of PDFs plus a question set.
 
     python -m evals.run_eval                    # retrieval metrics for every search mode
+    python -m evals.run_eval --dataset real     # the same on 10 real public PDFs
     python -m evals.run_eval --generation       # + answers from the configured LLM, judged
     python -m evals.run_eval --fail-under 0.9   # exit 1 if the gate metric is below 0.9 (CI)
 
-Retrieval needs only the local embedding and reranking models (downloaded once into
-the data dir). Generation uses the LLM configured as for the app (Ollama, or Groq when
+Datasets: ``fictional`` (default) generates 10 invented documents, so no model knows
+the answers; ``real`` downloads 10 public papers, standards and manuals (see
+evals/real/). Retrieval needs only the local embedding and reranking models (downloaded
+once into the data dir). Generation uses the LLM configured as for the app (Ollama, or Groq when
 GROQ_API_KEY is set) both to answer and, as a judge, to grade correctness and
-faithfulness. Results are written to evals/results/ as JSON and Markdown.
+faithfulness. Results are written to evals/results/<dataset>/ as JSON and Markdown.
 """
 
 from __future__ import annotations
@@ -42,6 +45,7 @@ from evals.metrics import (
     recall_at_k,
     reciprocal_rank,
 )
+from evals.real.download import download_all
 from ragbase.bm25 import BM25Index
 from ragbase.chain import QAChain, QAResult, format_context
 from ragbase.config import Settings
@@ -53,6 +57,7 @@ from ragbase.vector_store import VectorStore, collection_name
 
 EVALS_DIR = Path(__file__).resolve().parent
 DATASET = EVALS_DIR / "dataset.jsonl"
+REAL_DATASET = EVALS_DIR / "real" / "questions.jsonl"
 RESULTS_DIR = EVALS_DIR / "results"
 LLM_CONTEXT_K = 4  # the default pipeline sends the top 4 reranked passages to the LLM
 
@@ -72,6 +77,20 @@ def load_dataset(path: Path = DATASET) -> list[Question]:
         return [Question(**json.loads(line)) for line in f if line.strip()]
 
 
+@dataclass(frozen=True)
+class Dataset:
+    questions: Path
+    corpus: Callable[[Path], list[Path]]  # given a scratch dir, returns the PDFs to index
+
+
+DATASETS = {
+    # Generated at run time into the scratch dir.
+    "fictional": Dataset(DATASET, build_corpus),
+    # Downloaded once into evals/real/pdfs/ (pinned by SHA-256) and reused.
+    "real": Dataset(REAL_DATASET, lambda _scratch: download_all()),
+}
+
+
 # --- index -----------------------------------------------------------------------------
 
 
@@ -83,10 +102,10 @@ class Corpus:
     chunks: list[Document]
 
 
-def build_index(settings: Settings, corpus_dir: Path, embedder: Embedder) -> Corpus:
-    """Generate the corpus PDFs and index them into an in-memory vector store."""
+def build_index(settings: Settings, pdfs: Sequence[Path], embedder: Embedder) -> Corpus:
+    """Index the corpus PDFs into an in-memory vector store."""
     files = []
-    for path in build_corpus(corpus_dir):
+    for path in pdfs:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         files.append(StoredFile(name=path.name, path=path, sha256=digest))
     store = VectorStore(
@@ -97,6 +116,21 @@ def build_index(settings: Settings, corpus_dir: Path, embedder: Embedder) -> Cor
     )
     result = Ingestor(store, settings.chunk_size, settings.chunk_overlap).ingest(files)
     return Corpus(store, files, result.file_hashes, store.documents(result.file_hashes))
+
+
+def missing_evidence(questions: Sequence[Question], chunks: Sequence[Document]) -> list[str]:
+    """Evidence phrases found in no chunk: such a label can never count as retrieved.
+
+    Usually a typo, or text that PDF extraction renders differently (ligatures,
+    hyphenation, a phrase split across pages).
+    """
+    texts = [c.page_content for c in chunks]
+    return [
+        f"{q.id}: {phrase!r}"
+        for q in questions
+        for phrase in q.evidence
+        if not any(evidence_hits(texts, [phrase]))
+    ]
 
 
 # --- retrieval -------------------------------------------------------------------------
@@ -370,8 +404,11 @@ def _git_commit() -> str | None:
         return None
 
 
-def run_metadata(settings: Settings, questions: Sequence[Question], corpus: Corpus) -> dict:
+def run_metadata(
+    settings: Settings, questions: Sequence[Question], corpus: Corpus, dataset: str = "fictional"
+) -> dict:
     return {
+        "dataset": dataset,
         "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         "commit": _git_commit(),
         "python": platform.python_version(),
@@ -400,7 +437,7 @@ def retrieval_markdown(meta: dict, retrieval: dict) -> str:
     summary = retrieval["summary"]
     metrics = list(next(iter(summary.values())))
     lines = [
-        "# Retrieval evaluation",
+        f"# Retrieval evaluation: {meta.get('dataset', 'fictional')} dataset",
         "",
         f"{meta['answerable']} answerable questions over {meta['documents']} documents "
         f"({meta['chunks']} chunks of {meta['chunk_size']} characters). Embeddings: "
@@ -466,7 +503,7 @@ def generation_markdown(meta: dict, generation: dict, model: str) -> str:
         ),
     ]
     lines = [
-        "# Answer evaluation",
+        f"# Answer evaluation: {meta.get('dataset', 'fictional')} dataset",
         "",
         f"Model: `{model}` (also the judge). {meta['questions']} questions "
         f"({meta['questions'] - meta['answerable']} unanswerable). Run on {meta['date']}, "
@@ -491,6 +528,7 @@ def write(name: str, data: dict, markdown: str, directory: Path) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--dataset", choices=sorted(DATASETS), default="fictional")
     parser.add_argument(
         "--generation", action="store_true", help="also evaluate answers (needs an LLM)"
     )
@@ -498,23 +536,30 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--pace", type=float, default=0.0, help="seconds to wait between questions (API limits)"
     )
     parser.add_argument("--no-rerank", action="store_true", help="skip the reranked modes")
-    parser.add_argument("--output-dir", type=Path, default=RESULTS_DIR)
+    parser.add_argument("--output-dir", type=Path, help="default: evals/results/<dataset>/")
     parser.add_argument("--fail-under", type=float, help="minimum value of the gate metric")
     parser.add_argument("--gate-mode", default="hybrid+rerank")
     parser.add_argument("--gate-metric", default=f"recall@{LLM_CONTEXT_K}")
     args = parser.parse_args(argv)
 
     settings = Settings()  # .env and RAGBASE_* variables apply, as in the app
-    questions = load_dataset()
+    dataset = DATASETS[args.dataset]
+    output_dir = args.output_dir or RESULTS_DIR / args.dataset
+    questions = load_dataset(dataset.questions)
     with tempfile.TemporaryDirectory() as tmp:
         embedder = FastEmbedder(settings.embedding_model, cache_dir=settings.models_dir)
-        corpus = build_index(settings, Path(tmp), embedder)
+        corpus = build_index(settings, dataset.corpus(Path(tmp)), embedder)
+        missing = missing_evidence(questions, corpus.chunks)
+        if missing:
+            print("Evidence phrases not found in any chunk:", file=sys.stderr)
+            print("\n".join(f"  {m}" for m in missing), file=sys.stderr)
+            return 2
         reranker = (
             None
             if args.no_rerank
             else FlashRankReranker(settings.reranker_model, cache_dir=settings.models_dir)
         )
-        meta = run_metadata(settings, questions, corpus)
+        meta = run_metadata(settings, questions, corpus, args.dataset)
         if reranker is None:
             meta["reranker_model"] = None
 
@@ -529,7 +574,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "retrieval",
             {"meta": meta, **retrieval},
             retrieval_markdown(meta, retrieval),
-            args.output_dir,
+            output_dir,
         )
         print(retrieval_markdown(meta, retrieval))
 
@@ -543,7 +588,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             generation = evaluate_generation(questions, pipeline.qa, Judge(llm), pace_s=args.pace)
             meta = {**meta, "llm": describe_llm(settings)}
             markdown = generation_markdown(meta, generation, describe_llm(settings))
-            write("generation", {"meta": meta, **generation}, markdown, args.output_dir)
+            write("generation", {"meta": meta, **generation}, markdown, output_dir)
             print(markdown)
 
     if args.fail_under is not None:

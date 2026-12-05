@@ -4,12 +4,14 @@ No models are downloaded: the corpus is indexed with the hashing test embedder a
 the LLM and judge are scripted fakes.
 """
 
+import hashlib
+import io
 import logging
 from pathlib import Path
 
 import pytest
 
-from evals.corpus import DOCUMENTS
+from evals.corpus import DOCUMENTS, build_corpus
 from evals.metrics import (
     evidence_hits,
     hit_at_k,
@@ -19,7 +21,10 @@ from evals.metrics import (
     recall_at_k,
     reciprocal_rank,
 )
+from evals.real import download
 from evals.run_eval import (
+    DATASETS,
+    REAL_DATASET,
     Judge,
     RetryCounter,
     _cites_evidence,
@@ -27,6 +32,7 @@ from evals.run_eval import (
     evaluate_generation,
     evaluate_retrieval,
     load_dataset,
+    missing_evidence,
     retrieval_markdown,
     run_metadata,
     search_modes,
@@ -71,7 +77,7 @@ def test_summary_helpers():
 @pytest.fixture(scope="module")
 def corpus(tmp_path_factory):
     settings = Settings(_env_file=None)
-    return build_index(settings, tmp_path_factory.mktemp("corpus"), HashEmbedder())
+    return build_index(settings, build_corpus(tmp_path_factory.mktemp("corpus")), HashEmbedder())
 
 
 def test_dataset_is_well_formed():
@@ -100,8 +106,68 @@ def test_every_evidence_phrase_is_in_the_indexed_corpus(corpus):
             assert any(evidence_hits(texts, [phrase])), f"{q.id}: {phrase!r} not in any chunk"
 
 
+def test_missing_evidence_names_unknown_phrases(corpus):
+    questions = [q for q in load_dataset() if q.id == "q01"]
+    assert missing_evidence(questions, corpus.chunks) == []
+    questions[0].evidence = ["27 days of paid annual leave", "no such phrase anywhere"]
+    assert missing_evidence(questions, corpus.chunks) == ["q01: 'no such phrase anywhere'"]
+
+
+def test_real_dataset_uses_the_same_format():
+    assert set(DATASETS) == {"fictional", "real"}
+    questions = load_dataset(REAL_DATASET)
+    assert len(questions) >= 5
+    assert len({q.id for q in questions}) == len(questions)
+    assert all(not q.evidence and q.reference_answer is None for q in questions if not q.answerable)
+    assert all(q.evidence and q.reference_answer for q in questions if q.answerable)
+    assert {q.type for q in questions} <= {
+        "fact",
+        "paraphrase",
+        "keyword",
+        "multi_hop",
+        "unanswerable",
+    }
+
+
+def test_real_sources_are_pinned():
+    names = [s.name for s in download.SOURCES]
+    assert len(names) == 10 and len(set(names)) == 10
+    assert all(len(s.sha256) == 64 and s.url.startswith("https://") for s in download.SOURCES)
+    assert all(s.license for s in download.SOURCES)
+
+
+class _Response(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _source(data: bytes) -> download.Source:
+    digest = hashlib.sha256(data).hexdigest()
+    return download.Source("doc.pdf", "Doc", "https://example.org/doc.pdf", digest, "CC0")
+
+
+def test_fetch_saves_a_file_with_the_pinned_hash(tmp_path, monkeypatch):
+    monkeypatch.setattr(download.urllib.request, "urlopen", lambda *a, **k: _Response(b"%PDF"))
+    path = download.fetch(_source(b"%PDF"), tmp_path)
+    assert path.read_bytes() == b"%PDF"
+
+    # An identical copy on disk is reused without downloading.
+    monkeypatch.setattr(download.urllib.request, "urlopen", lambda *a, **k: 1 / 0)
+    assert download.fetch(_source(b"%PDF"), tmp_path) == path
+
+
+def test_fetch_rejects_a_changed_document(tmp_path, monkeypatch):
+    monkeypatch.setattr(download.urllib.request, "urlopen", lambda *a, **k: _Response(b"new"))
+    with pytest.raises(download.DownloadError, match="has changed"):
+        download.fetch(_source(b"old"), tmp_path)
+    assert list(tmp_path.iterdir()) == []  # nothing half-written or wrong is kept
+
+
 def test_corpus_pdfs_are_reproducible(tmp_path: Path, corpus):
-    again = build_index(Settings(_env_file=None), tmp_path, HashEmbedder())
+    again = build_index(Settings(_env_file=None), build_corpus(tmp_path), HashEmbedder())
     assert again.hashes == corpus.hashes
 
 
