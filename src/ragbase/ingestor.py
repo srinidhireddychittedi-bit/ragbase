@@ -60,6 +60,16 @@ def load_pdf(path: Path, source_name: str | None = None, max_pages: int = 500) -
         pdf.close()
 
 
+def count_pages(path: Path) -> int:
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument(str(path))
+    try:
+        return len(pdf)
+    finally:
+        pdf.close()
+
+
 def split_documents(
     documents: Iterable[Document], chunk_size: int, chunk_overlap: int
 ) -> list[Document]:

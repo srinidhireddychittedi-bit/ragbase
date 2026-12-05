@@ -79,10 +79,23 @@ class Settings(BaseSettings):
         default=True,
         description="Keep the vector index on disk so restarts don't re-embed documents.",
     )
+    qdrant_url: str | None = Field(
+        default=None,
+        description="Use a Qdrant server (e.g. http://localhost:6333) instead of the local "
+        "index, so the UI and the API can share one index.",
+    )
+    database_url: str | None = Field(
+        default=None, description="SQLAlchemy URL; defaults to SQLite in data_dir."
+    )
+
+    # --- API -------------------------------------------------------------------
+    api_key: SecretStr | None = Field(
+        default=None, description="Required in the X-API-Key header for write endpoints."
+    )
     history_messages: int = Field(default=6, ge=0)
     conversation_messages_limit: int = Field(default=0, ge=0)
 
-    @field_validator("groq_api_key")
+    @field_validator("groq_api_key", "api_key")
     @classmethod
     def _blank_key_is_none(cls, value: SecretStr | None) -> SecretStr | None:
         # `GROQ_API_KEY=` in a .env file must mean "no key", not "use Groq with an empty key".
@@ -99,6 +112,10 @@ class Settings(BaseSettings):
         if self.llm_provider is LLMProvider.GROQ and self.groq_api_key is None:
             raise ValueError("RAGBASE_LLM_PROVIDER=groq needs GROQ_API_KEY to be set")
         return self
+
+    @property
+    def resolved_database_url(self) -> str:
+        return self.database_url or f"sqlite:///{self.data_dir / 'ragbase.db'}"
 
     @property
     def resolved_provider(self) -> LLMProvider:

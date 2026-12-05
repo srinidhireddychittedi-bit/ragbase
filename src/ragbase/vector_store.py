@@ -52,17 +52,21 @@ def _file_filter(file_hashes: Collection[str] | None) -> models.Filter | None:
 
 
 class VectorStore:
-    """Qdrant collection, in memory by default or persisted to ``path``."""
+    """Qdrant collection: in memory, persisted to ``path``, or on a server at ``url``."""
 
     def __init__(
         self,
         embedder: Embedder,
         collection: str = "documents",
         path: Path | None = None,
+        url: str | None = None,
     ) -> None:
         self.embedder = embedder
         self.collection = collection
-        if path is None:
+        if url is not None:
+            # A Qdrant server can be shared by several processes (UI + API).
+            self.client = QdrantClient(url=url)
+        elif path is None:
             self.client = QdrantClient(location=":memory:")
         else:
             path.mkdir(parents=True, exist_ok=True)

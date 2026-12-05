@@ -35,6 +35,7 @@ def result_to_message(result: QAResult) -> dict[str, Any]:
         "content": answer.answer,
         "answerable": answer.answerable,
         "confidence": answer.confidence,
+        "citations": [citation.model_dump() for citation in answer.citations],
         "search_query": result.search_query,
         "sources": sources,
         "warnings": warnings,

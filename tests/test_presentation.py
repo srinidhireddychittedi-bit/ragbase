@@ -32,6 +32,9 @@ def test_result_to_message_is_json_serialisable_and_marks_cited_sources():
     json.dumps(message)  # storable as-is
     assert [s["cited"] for s in message["sources"]] == [True, False]
     assert message["sources"][0]["quote"] == "Penguins live"
+    assert message["citations"] == [
+        {"source_id": 1, "file": "a.pdf", "page": 1, "quote": "Penguins live"}
+    ]
     assert message["sources"][1]["label"] == "b.pdf p.4"
     assert any("[5]" in w for w in message["warnings"])
     assert message["tool_calls"][0]["name"] == "search_documents"

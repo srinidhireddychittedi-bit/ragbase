@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from langchain_core.language_models import BaseChatModel
+
 from ragbase.agent import DocumentAgent, DocumentLibrary
 from ragbase.bm25 import BM25Index
 from ragbase.chain import QAChain
@@ -34,6 +36,7 @@ def create_store(settings: Settings) -> VectorStore:
             settings.embedding_model, settings.chunk_size, settings.chunk_overlap
         ),
         path=settings.index_dir if settings.persist_index else None,
+        url=settings.qdrant_url,
     )
 
 
@@ -57,7 +60,10 @@ class RagPipeline:
 
 
 def build_pipeline(
-    files: Iterable[StoredFile], settings: Settings, store: VectorStore
+    files: Iterable[StoredFile],
+    settings: Settings,
+    store: VectorStore,
+    llm: BaseChatModel | None = None,
 ) -> RagPipeline:
     """Index any new files and build the QA chain and agent, scoped to exactly these files."""
     files = list(files)
@@ -65,7 +71,7 @@ def build_pipeline(
         store, settings.chunk_size, settings.chunk_overlap, max_pages=settings.max_pages
     )
     result = ingestor.ingest(files)
-    llm = create_llm(settings)
+    llm = llm or create_llm(settings)
     retriever = Retriever(
         create_searcher(store, result.file_hashes, settings),
         k=settings.retriever_k,
