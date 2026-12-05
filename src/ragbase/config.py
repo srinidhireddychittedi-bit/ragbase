@@ -3,6 +3,9 @@
 Every setting can be overridden with an environment variable prefixed with
 ``RAGBASE_`` (for example ``RAGBASE_LLM_PROVIDER=groq``). ``GROQ_API_KEY`` is
 read without the prefix so existing `.env` files keep working.
+
+Invalid values fail fast with a pydantic ``ValidationError`` that names the
+setting, instead of surfacing later as a confusing error deep in the pipeline.
 """
 
 from __future__ import annotations
@@ -11,7 +14,7 @@ from enum import Enum
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import AliasChoices, Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -33,38 +36,63 @@ class Settings(BaseSettings):
         default=None,
         description="ollama or groq. When unset, Groq is used if GROQ_API_KEY is set.",
     )
-    ollama_model: str = "gemma2:9b"
+    ollama_model: str = Field(default="gemma2:9b", min_length=1)
     ollama_base_url: str = "http://localhost:11434"
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = Field(default="llama-3.3-70b-versatile", min_length=1)
     groq_api_key: SecretStr | None = Field(
         default=None,
         validation_alias=AliasChoices("GROQ_API_KEY", "RAGBASE_GROQ_API_KEY"),
     )
-    temperature: float = 0.0
-    max_tokens: int = 2048
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    max_tokens: int = Field(default=2048, gt=0)
+    request_timeout: float = Field(default=120.0, gt=0, description="Seconds per LLM call.")
 
     # --- Ingestion -----------------------------------------------------------
-    embedding_model: str = "BAAI/bge-small-en-v1.5"
-    chunk_size: int = 1024
-    chunk_overlap: int = 128
+    embedding_model: str = Field(default="BAAI/bge-small-en-v1.5", min_length=1)
+    chunk_size: int = Field(default=1024, ge=100)
+    chunk_overlap: int = Field(default=128, ge=0)
+    max_upload_mb: float = Field(default=50.0, gt=0)
+    max_pages: int = Field(default=500, gt=0)
 
     # --- Retrieval -----------------------------------------------------------
-    retriever_k: int = 8
+    retriever_k: int = Field(default=8, gt=0)
     rerank_enabled: bool = True
     reranker_model: str = "ms-marco-MiniLM-L-12-v2"
-    rerank_top_n: int = 4
+    rerank_top_n: int = Field(default=4, gt=0)
     llm_filter_enabled: bool = False
 
     # --- Storage & UI --------------------------------------------------------
     data_dir: Path = Path(".ragbase")
-    history_messages: int = 6
-    conversation_messages_limit: int = 0
+    history_messages: int = Field(default=6, ge=0)
+    conversation_messages_limit: int = Field(default=0, ge=0)
+
+    @field_validator("groq_api_key")
+    @classmethod
+    def _blank_key_is_none(cls, value: SecretStr | None) -> SecretStr | None:
+        # `GROQ_API_KEY=` in a .env file must mean "no key", not "use Groq with an empty key".
+        if value is None or not value.get_secret_value().strip():
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def _check_consistency(self) -> Settings:
+        if self.chunk_overlap >= self.chunk_size:
+            raise ValueError("chunk_overlap must be smaller than chunk_size")
+        if self.rerank_top_n > self.retriever_k:
+            raise ValueError("rerank_top_n cannot be larger than retriever_k")
+        if self.llm_provider is LLMProvider.GROQ and self.groq_api_key is None:
+            raise ValueError("RAGBASE_LLM_PROVIDER=groq needs GROQ_API_KEY to be set")
+        return self
 
     @property
     def resolved_provider(self) -> LLMProvider:
         if self.llm_provider is not None:
             return self.llm_provider
         return LLMProvider.GROQ if self.groq_api_key else LLMProvider.OLLAMA
+
+    @property
+    def max_upload_bytes(self) -> int:
+        return int(self.max_upload_mb * 1024 * 1024)
 
     @property
     def uploads_dir(self) -> Path:
