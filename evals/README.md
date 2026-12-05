@@ -9,7 +9,9 @@ python -m evals.run_eval --generation       # also answer and grade with the con
 python -m evals.run_eval --dataset real     # 10 real public PDFs instead (see real/)
 ```
 
-Results are written to `results/<dataset>/` as JSON (every question) and Markdown.
+Results are written to `results/<dataset>/` as JSON (every question) and Markdown, and
+record the commit they were measured on. The runner refuses to start with uncommitted
+changes, so that commit always describes the code and questions that produced them.
 There are two datasets: `fictional` (below, the default and the CI gate) and `real`
 ([`real/`](real/README.md): papers, NIST standards and an FAA manual, downloaded on first
 use).

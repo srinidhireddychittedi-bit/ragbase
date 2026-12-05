@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from evals import run_eval
 from evals.corpus import DOCUMENTS, build_corpus
 from evals.metrics import (
     evidence_hits,
@@ -288,6 +289,25 @@ def test_cites_evidence_counts_the_first_evidence_phrase(corpus):
     result = validate_answer(answer, [passage])
     assert _cites_evidence(result, ["27 days of paid annual leave"])
     assert not _cites_evidence(result, ["E-214"])
+
+
+def test_results_name_the_checked_out_commit(corpus):
+    meta = run_metadata(Settings(_env_file=None), load_dataset(), corpus)
+    assert meta["commit"] == run_eval.git_commit()
+    assert meta["commit"] and len(meta["commit"]) >= 7
+
+
+def test_cli_refuses_to_run_with_uncommitted_changes(monkeypatch, capsys):
+    monkeypatch.setattr(run_eval, "uncommitted_changes", lambda: [" M evals/dataset.jsonl"])
+    monkeypatch.setattr(run_eval, "build_index", lambda *a: pytest.fail("must not index"))
+    assert run_eval.main([]) == 2
+    assert "evals/dataset.jsonl" in capsys.readouterr().err
+
+
+def test_cli_refuses_to_run_outside_git(monkeypatch, capsys):
+    monkeypatch.setattr(run_eval, "git_commit", lambda: None)
+    assert run_eval.main([]) == 2
+    assert "git checkout" in capsys.readouterr().err
 
 
 def test_retry_counter_counts_sdk_retry_logs():

@@ -415,18 +415,30 @@ def evaluate_generation(
 # --- reporting -------------------------------------------------------------------------
 
 
-def _git_commit() -> str | None:
+def _git(*args: str) -> str | None:
     try:
         out = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            capture_output=True,
-            text=True,
-            cwd=EVALS_DIR,
-            check=True,
+            ["git", *args], capture_output=True, text=True, cwd=EVALS_DIR, check=True
         )
-        return out.stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return None
+    return out.stdout
+
+
+def git_commit() -> str | None:
+    """The short hash of the checked-out commit, or None outside a git checkout."""
+    out = _git("rev-parse", "--short", "HEAD")
+    return out.strip() if out else None
+
+
+def uncommitted_changes() -> list[str]:
+    """Modified, staged or untracked files (gitignored files such as the models don't count).
+
+    Results must describe a commit someone can check out, so the CLI refuses to run
+    when this isn't empty.
+    """
+    out = _git("status", "--porcelain")
+    return out.splitlines() if out else []
 
 
 def run_metadata(
@@ -435,7 +447,7 @@ def run_metadata(
     return {
         "dataset": dataset,
         "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-        "commit": _git_commit(),
+        "commit": git_commit(),
         "python": platform.python_version(),
         "questions": len(questions),
         "answerable": sum(q.answerable for q in questions),
@@ -590,6 +602,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--gate-mode", default="hybrid+rerank")
     parser.add_argument("--gate-metric", default=f"recall@{LLM_CONTEXT_K}")
     args = parser.parse_args(argv)
+
+    if git_commit() is None:
+        print("error: run the eval from a git checkout, so results name a commit", file=sys.stderr)
+        return 2
+    changes = uncommitted_changes()
+    if changes:
+        print(
+            "error: commit or stash your changes first, so the results describe a real "
+            "commit:\n" + "\n".join(f"  {line}" for line in changes),
+            file=sys.stderr,
+        )
+        return 2
 
     settings = Settings()  # .env and RAGBASE_* variables apply, as in the app
     dataset = DATASETS[args.dataset]
