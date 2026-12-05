@@ -19,6 +19,8 @@ def create_llm(settings: Settings) -> BaseChatModel:
             api_key=settings.groq_api_key,
             temperature=settings.temperature,
             max_tokens=settings.max_tokens,
+            timeout=settings.request_timeout,
+            max_retries=2,
         )
 
     from langchain_ollama import ChatOllama
@@ -29,6 +31,8 @@ def create_llm(settings: Settings) -> BaseChatModel:
         temperature=settings.temperature,
         num_predict=settings.max_tokens,
         keep_alive="1h",
+        # Without a timeout a stuck Ollama server would hang the UI forever.
+        client_kwargs={"timeout": settings.request_timeout},
     )
 
 
