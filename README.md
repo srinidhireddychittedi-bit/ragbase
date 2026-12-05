@@ -6,6 +6,8 @@ RagBase extracts the text from your PDFs, indexes it in a local Qdrant vector da
 answers questions with a local LLM (Ollama) or, optionally, the Groq API. Nothing leaves your
 machine unless you choose Groq.
 
+**Live demo:** _not deployed yet. Add the URL here after deploying (see [docs/deploy.md](docs/deploy.md))._
+
 ## Features
 
 - Chat with one or more PDFs at once, with conversation memory
@@ -69,6 +71,17 @@ Interactive docs are at http://localhost:8000/docs. See the [API reference](#res
 The on-disk vector index can only be opened by one process at a time. To run the UI and
 the API together, start a Qdrant server (`docker run -p 6333:6333 qdrant/qdrant`) and set
 `RAGBASE_QDRANT_URL=http://localhost:6333` for both.
+
+### Run with Docker
+
+```sh
+cp .env.example .env              # add GROQ_API_KEY (and RAGBASE_API_KEY for the API)
+docker compose up --build         # UI on :8501, API on :8000, plus a Qdrant server
+docker compose --profile ollama up --build   # fully local, with an Ollama container
+```
+
+The image is multi-stage, runs as a non-root user, has a health check and logs JSON.
+Deploying to Streamlit Community Cloud, Render or Fly.io: [docs/deploy.md](docs/deploy.md).
 
 ### Use Groq instead of Ollama (optional)
 
@@ -137,7 +150,9 @@ Set any of these in the environment or in `.env` (see [`.env.example`](.env.exam
 | `RAGBASE_GROQ_MODEL` | `openai/gpt-oss-120b` | Groq model name ([available models](https://console.groq.com/docs/models)) |
 | `RAGBASE_TEMPERATURE` | `0.0` | Sampling temperature |
 | `RAGBASE_REQUEST_TIMEOUT` | `120` | Seconds before an LLM call times out |
+| `RAGBASE_LLM_MAX_RETRIES` | `2` | Retries with backoff: Groq rate limits / server errors, Ollama connection failures |
 | `RAGBASE_MAX_UPLOAD_MB` / `RAGBASE_MAX_PAGES` | `50` / `500` | Per-file upload limits |
+| `RAGBASE_MAX_UPLOAD_FILES` | `20` | Files per upload |
 | `RAGBASE_EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | Any FastEmbed text model |
 | `RAGBASE_CHUNK_SIZE` / `RAGBASE_CHUNK_OVERLAP` | `1024` / `128` | Chunking, in characters |
 | `RAGBASE_RETRIEVAL_MODE` | `hybrid` | `hybrid` (BM25 + vector, fused with RRF) or `vector` |
@@ -155,6 +170,7 @@ Set any of these in the environment or in `.env` (see [`.env.example`](.env.exam
 | `RAGBASE_QDRANT_URL` | | Use a Qdrant server instead of the on-disk index (needed to run UI and API together) |
 | `RAGBASE_DATABASE_URL` | `sqlite:///<data dir>/ragbase.db` | Any SQLAlchemy URL, e.g. `postgresql+psycopg://user:pass@host/db` (install the driver) |
 | `RAGBASE_API_KEY` | | Key for the API's write and admin endpoints (`X-API-Key` header); unset = disabled |
+| `RAGBASE_LOG_LEVEL` / `RAGBASE_LOG_FORMAT` | `INFO` / `text` | `json` writes one JSON object per line, with a `request_id` (default in Docker) |
 
 ## REST API
 
@@ -252,11 +268,13 @@ verdict holds, with one nitpick: one answer added a "$" that the documents never
 pip install -e ".[dev]"
 pytest
 ruff check . && ruff format --check .
+mypy                          # type-checks src/
 python -m evals.run_eval      # retrieval benchmark (downloads the local models once)
 ```
 
 CI runs the same checks on Python 3.11–3.13 for every push and pull request, plus the
-retrieval benchmark with a quality threshold.
+retrieval benchmark with a quality threshold, and builds the Docker image and
+smoke-tests both containers (non-root user, health checks, request IDs in the logs).
 
 ## Tech stack
 
