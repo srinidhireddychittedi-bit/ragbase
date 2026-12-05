@@ -12,7 +12,12 @@ machine unless you choose Groq.
 - Hybrid retrieval: BM25 keyword search + vector search, fused with Reciprocal Rank Fusion,
   then reranked with FlashRank
 - Follow-up questions ("what about page 3?") are rewritten into standalone search queries
-- Answers cite their sources as `[1]`, `[2]`, and each answer lists the file and page it came from
+- Structured answers: the LLM returns a validated `Answer` (text, citations with quotes,
+  confidence, `answerable`). Citations to passages that weren't retrieved are dropped, quotes
+  are checked against the source, and malformed replies are retried once
+- Says "not in your documents" (`answerable=false`) instead of guessing
+- Optional agent mode: a small tool-calling loop (search, read a page, list or summarize
+  documents; max 5 calls) with every tool call shown in the UI
 - Runs fully locally: Ollama for the LLM, FastEmbed for embeddings, FlashRank for reranking
 - Optional Groq API for fast hosted inference (used automatically when `GROQ_API_KEY` is set)
 - Persistent index keyed by file content hash: restarts and re-uploads never re-embed
@@ -66,12 +71,15 @@ PDFs ──► Ingestor ──► Qdrant (on disk, chunks tagged with file SHA-2
           │  recursive character splitter
           │  FastEmbed embeddings
           ▼
-Question ──► Query rewriter ──► Retriever ──────────────► QA chain ──► streamed answer + sources
-              │ follow-up →      │ vector search (top k)    │ prompt with context, page labels
-              │ standalone query │ BM25 search (top k)      │ and recent chat history
-                                 │ Reciprocal Rank Fusion   │ Ollama or Groq
-                                 │ FlashRank rerank (top n)
+Question ──► Query rewriter ──► Retriever ──────────────► Answer generator ──► validated Answer
+              │ follow-up →      │ vector search (top k)    │ structured output   │ citations checked
+              │ standalone query │ BM25 search (top k)      │ (tool calling /     │ against sources,
+                                 │ Reciprocal Rank Fusion   │ JSON mode),         │ quotes verified,
+                                 │ FlashRank rerank (top n) │ retry once          │ answerable flag
                                  │ optional LLM filter
+
+Agent mode: the LLM calls search_documents / get_page / list_documents /
+summarize_document (max 5 calls); the passages it saw go to the same answer generator.
 ```
 
 | Module | Purpose |
@@ -86,7 +94,10 @@ Question ──► Query rewriter ──► Retriever ────────�
 | `src/ragbase/query_rewriter.py` | Turns follow-up questions into standalone search queries |
 | `src/ragbase/errors.py` | Maps LLM/network failures to actionable messages |
 | `src/ragbase/model.py` | Creates the Ollama or Groq chat model |
-| `src/ragbase/chain.py` | Prompt, history handling and answer streaming |
+| `src/ragbase/schemas.py` | The `Answer` / `Citation` models the LLM must return |
+| `src/ragbase/chain.py` | Prompt, structured output with retry, answer validation |
+| `src/ragbase/agent.py` | Agent mode: tools and a hand-written tool-calling loop |
+| `src/ragbase/presentation.py` | Turns a result into a JSON-serialisable chat message |
 | `src/ragbase/pipeline.py` | Wires everything together |
 | `app.py` | Streamlit UI |
 
@@ -112,6 +123,7 @@ Set any of these in the environment or in `.env` (see [`.env.example`](.env.exam
 | `RAGBASE_RERANK_ENABLED` | `true` | Rerank passages with FlashRank |
 | `RAGBASE_RERANK_TOP_N` | `4` | Passages kept after reranking |
 | `RAGBASE_LLM_FILTER_ENABLED` | `false` | Ask the LLM to drop irrelevant passages (slower) |
+| `RAGBASE_AGENT_MAX_TOOL_CALLS` | `5` | Tool-call budget per question in agent mode (1-10) |
 | `RAGBASE_QUERY_REWRITE_ENABLED` | `true` | Rewrite follow-ups into standalone queries (one extra LLM call per follow-up) |
 | `RAGBASE_HISTORY_MESSAGES` | `6` | Previous messages sent with each question |
 | `RAGBASE_CONVERSATION_MESSAGES_LIMIT` | `0` | Max messages per conversation (0 = no limit) |
