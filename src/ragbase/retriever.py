@@ -67,7 +67,9 @@ class LLMRelevanceFilter:
         if not documents:
             return []
         verdicts = self._chain.batch(
-            [{"question": query, "passage": d.page_content} for d in documents]
+            [{"question": query, "passage": d.page_content} for d in documents],
+            # Bound parallel calls so a local Ollama server isn't flooded.
+            config={"max_concurrency": 4},
         )
         kept = [d for d, v in zip(documents, verdicts, strict=True) if _is_yes(v)]
         # Never return nothing just because the judge was overly strict.

@@ -2,7 +2,14 @@ from langchain_core.documents import Document
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, HumanMessage
 
-from ragbase.chain import QAChain, format_context, format_source, to_messages
+from ragbase.chain import (
+    MAX_HISTORY_MESSAGE_CHARS,
+    QAChain,
+    format_context,
+    format_source,
+    invalid_citations,
+    to_messages,
+)
 
 
 class StaticRetriever:
@@ -57,3 +64,24 @@ def test_history_is_trimmed():
     history = [{"role": "user", "content": str(i)} for i in range(5)]
     inputs = chain._inputs("q", history, [])
     assert [m.content for m in inputs["history"]] == ["3", "4"]
+
+
+# --- Regression tests for history size and citations --------------------------
+
+
+def test_long_history_messages_are_truncated():
+    [message] = to_messages([{"role": "assistant", "content": "x" * 10_000}])
+    assert len(message.content) <= MAX_HISTORY_MESSAGE_CHARS + 10
+
+
+def test_history_zero_sends_nothing():
+    chain = QAChain(
+        GenericFakeChatModel(messages=iter([])), StaticRetriever([]), history_messages=0
+    )
+    assert chain._inputs("q", [{"role": "user", "content": "old"}], [])["history"] == []
+
+
+def test_invalid_citations():
+    text = "Penguins live in Antarctica [1][2]. Also see [5] and [0]. Not a cite: [a]."
+    assert invalid_citations(text, source_count=2) == [0, 5]
+    assert invalid_citations("No citations.", source_count=0) == []

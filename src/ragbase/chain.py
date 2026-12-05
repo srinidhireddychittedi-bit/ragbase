@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 
@@ -34,6 +35,13 @@ _PROMPT = ChatPromptTemplate.from_messages(
 )
 
 
+# Recent turns are sent to the LLM for follow-up questions. Both the number of
+# messages (``history_messages``) and the length of each one are capped, so a long
+# conversation can't overflow the model's context window.
+MAX_HISTORY_MESSAGE_CHARS = 2000
+_CITATION = re.compile(r"\[(\d+)\]")
+
+
 def format_source(document: Document) -> str:
     source = document.metadata.get("source", "document")
     page = document.metadata.get("page")
@@ -52,11 +60,20 @@ def to_messages(history: Sequence[dict]) -> list[BaseMessage]:
     """Convert ``{"role", "content"}`` dicts (as kept by the UI) into LangChain messages."""
     messages: list[BaseMessage] = []
     for item in history:
+        content = item["content"]
+        if len(content) > MAX_HISTORY_MESSAGE_CHARS:
+            content = content[:MAX_HISTORY_MESSAGE_CHARS] + " [...]"
         if item["role"] == "user":
-            messages.append(HumanMessage(item["content"]))
+            messages.append(HumanMessage(content))
         elif item["role"] == "assistant":
-            messages.append(AIMessage(item["content"]))
+            messages.append(AIMessage(content))
     return messages
+
+
+def invalid_citations(text: str, source_count: int) -> list[int]:
+    """Citation numbers like ``[7]`` in ``text`` that don't match any of the sources shown."""
+    cited = {int(n) for n in _CITATION.findall(text)}
+    return sorted(n for n in cited if not 1 <= n <= source_count)
 
 
 @dataclass
