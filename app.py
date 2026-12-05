@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from ragbase.config import Settings, get_settings
 from ragbase.errors import friendly_error
 from ragbase.ingestor import DocumentError
+from ragbase.logs import configure_logging, request_context
 from ragbase.model import describe_llm
 from ragbase.service import RagService
 
@@ -38,6 +39,7 @@ def get_service(_settings: Settings) -> RagService:
 
     The leading underscore tells Streamlit not to hash the argument.
     """
+    configure_logging(_settings.log_level, _settings.log_format)
     return RagService(_settings)
 
 
@@ -153,19 +155,20 @@ def main() -> None:
         st.session_state.documents_key = key
         reset_conversation()
 
-    try:
-        with st.spinner(f"Analyzing {len(stored)} document(s)..."):
-            pipeline = service.load(stored)
-    except DocumentError as error:
-        st.error(str(error))
-        st.stop()
-    except Exception:
-        logger.exception("Failed to index documents")
-        st.error(
-            "Could not index the documents. The embedding or reranking model may have "
-            "failed to download, or the index/database is not reachable. Check the logs."
-        )
-        st.stop()
+    with request_context():
+        try:
+            with st.spinner(f"Analyzing {len(stored)} document(s)..."):
+                pipeline = service.load(stored)
+        except DocumentError as error:
+            st.error(str(error))
+            st.stop()
+        except Exception:
+            logger.exception("Failed to index documents")
+            st.error(
+                "Could not index the documents. The embedding or reranking model may have "
+                "failed to download, or the index/database is not reachable. Check the logs."
+            )
+            st.stop()
     ingest = pipeline.ingest
     if ingest.reused_files:
         st.caption(
@@ -195,29 +198,31 @@ def main() -> None:
 
     with st.chat_message("assistant", avatar=AVATARS["assistant"]):
         agent_mode = st.session_state.get("agent_mode", False)
-        try:
-            with st.status(random.choice(LOADING_MESSAGES), state="running") as status:
-                # The service loads the conversation history from the database,
-                # and saves the question, the answer and a query log entry.
-                outcome = service.ask(
-                    question,
-                    stored,
-                    conversation_id=st.session_state.conversation_id,
-                    agent=agent_mode,
-                )
-                message = outcome.message
-                if agent_mode:
-                    label = f"Made {len(message['tool_calls'])} tool call(s)"
-                else:
-                    label = f"Found {len(message['sources'])} relevant passage(s)"
-                    if message["search_query"] != question:
-                        label += f" for “{message['search_query']}”"
-                status.update(label=label, state="complete")
-        except Exception as error:
-            logger.exception("Failed to answer question")
-            st.error(friendly_error(error, settings))
-            st.session_state.messages.pop()  # let the user ask again
-            st.stop()
+        # One request ID per question, so all its log lines can be found together.
+        with request_context():
+            try:
+                with st.status(random.choice(LOADING_MESSAGES), state="running") as status:
+                    # The service loads the conversation history from the database,
+                    # and saves the question, the answer and a query log entry.
+                    outcome = service.ask(
+                        question,
+                        stored,
+                        conversation_id=st.session_state.conversation_id,
+                        agent=agent_mode,
+                    )
+                    message = outcome.message
+                    if agent_mode:
+                        label = f"Made {len(message['tool_calls'])} tool call(s)"
+                    else:
+                        label = f"Found {len(message['sources'])} relevant passage(s)"
+                        if message["search_query"] != question:
+                            label += f" for “{message['search_query']}”"
+                    status.update(label=label, state="complete")
+            except Exception as error:
+                logger.exception("Failed to answer question")
+                st.error(friendly_error(error, settings))
+                st.session_state.messages.pop()  # let the user ask again
+                st.stop()
         st.session_state.conversation_id = outcome.conversation_id
         render_message(message, service)
 

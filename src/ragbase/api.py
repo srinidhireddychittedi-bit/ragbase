@@ -5,17 +5,21 @@ Run with:  uvicorn ragbase.api:app --port 8000      (docs at /docs)
 Endpoints that write data or reveal usage (uploads, questions, feedback, stats)
 need the ``X-API-Key`` header to match ``RAGBASE_API_KEY``. If no key is configured
 they are disabled (503): failing closed beats accidentally running an open API.
+
+Every response carries an ``X-Request-ID`` header (the client's, if it sent a valid
+one), and every log line written while handling the request includes that ID.
 """
 
 from __future__ import annotations
 
 import logging
 import secrets
+import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -24,6 +28,7 @@ from ragbase import repository as repo
 from ragbase.config import Settings, get_settings
 from ragbase.errors import friendly_error
 from ragbase.ingestor import DocumentError
+from ragbase.logs import configure_logging, request_context
 from ragbase.schemas import Answer
 from ragbase.service import NotFoundError, RagService
 
@@ -172,7 +177,9 @@ WriteAccess = Depends(require_api_key)
 async def lifespan(app: FastAPI):
     # Tests set app.state.service themselves; otherwise build the real service once.
     if getattr(app.state, "service", None) is None:
-        app.state.service = RagService(get_settings())
+        settings = get_settings()
+        configure_logging(settings.log_level, settings.log_format)
+        app.state.service = RagService(settings)
     yield
 
 
@@ -182,6 +189,28 @@ app = FastAPI(
     description="Ask questions about your PDFs and get structured, cited answers.",
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def request_id_and_logging(request: Request, call_next):
+    """Assign a request ID and log one line per request."""
+    with request_context(request.headers.get("x-request-id")) as request_id:
+        start = time.perf_counter()
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        logger.info(
+            "%s %s %d",
+            request.method,
+            request.url.path,
+            response.status_code,
+            extra={
+                "method": request.method,
+                "path": request.url.path,
+                "status": response.status_code,
+                "duration_ms": round((time.perf_counter() - start) * 1000, 1),
+            },
+        )
+        return response
 
 
 @app.get("/health", response_model=HealthOut, tags=["meta"])

@@ -13,6 +13,7 @@ from __future__ import annotations
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -92,6 +93,8 @@ class Settings(BaseSettings):
     api_key: SecretStr | None = Field(
         default=None, description="Required in the X-API-Key header for write endpoints."
     )
+    log_level: str = Field(default="INFO", pattern=r"(?i)^(DEBUG|INFO|WARNING|ERROR)$")
+    log_format: Literal["text", "json"] = "text"
     history_messages: int = Field(default=6, ge=0)
     conversation_messages_limit: int = Field(default=0, ge=0)
 

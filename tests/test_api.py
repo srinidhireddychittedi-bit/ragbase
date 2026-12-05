@@ -187,3 +187,12 @@ def test_feedback_and_stats(client, pdf_bytes):
     assert stats["thumbs_up_rate"] == 1.0
     assert stats["top_documents"] == [{"filename": "animals.pdf", "questions": 1}]
     assert len(stats["questions_per_day"]) == 1
+
+
+def test_request_ids_are_echoed_or_generated(client):
+    assert (
+        client.get("/health", headers={"X-Request-ID": "trace-42"}).headers["X-Request-ID"]
+        == "trace-42"
+    )
+    generated = client.get("/health", headers={"X-Request-ID": "bad id!"}).headers["X-Request-ID"]
+    assert generated != "bad id!" and len(generated) == 32

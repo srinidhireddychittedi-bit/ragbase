@@ -87,8 +87,21 @@ class RagService:
                 self._pipelines.move_to_end(key)
                 return self._pipelines[key]
             # Built under the lock so two requests never index the same file at once.
+            start = time.perf_counter()
             pipeline = build_pipeline(files, self.settings, self.store, llm=self.llm)
             self._register(files, pipeline.ingest.file_hashes)
+            ingest = pipeline.ingest
+            logger.info(
+                "loaded %d document(s)",
+                len(files),
+                extra={
+                    "documents": len(files),
+                    "new_files": len(ingest.new_files),
+                    "reused_files": len(ingest.reused_files),
+                    "new_chunks": ingest.new_chunks,
+                    "duration_ms": round((time.perf_counter() - start) * 1000, 1),
+                },
+            )
             self._pipelines[key] = pipeline
             if len(self._pipelines) > _MAX_CACHED_PIPELINES:
                 self._pipelines.popitem(last=False)  # evict the least recently used
@@ -173,7 +186,19 @@ class RagService:
                 message_id=reply.id,
             )
             message_id = reply.id
-        logger.info("answered question in %.0f ms (agent=%s)", latency_ms, agent)
+        logger.info(
+            "answered question in %.0f ms",
+            latency_ms,
+            extra={
+                "conversation_id": conversation_id,
+                "message_id": message_id,
+                "latency_ms": latency_ms,
+                "agent": agent,
+                "answerable": message["answerable"],
+                "sources": len(result.sources),
+                "warnings": len(message["warnings"]),
+            },
+        )
         return AskOutcome(
             conversation_id, message_id, {**message, "message_id": message_id}, latency_ms
         )
