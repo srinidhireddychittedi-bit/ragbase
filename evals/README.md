@@ -59,3 +59,10 @@ Answers (`--generation`):
   small differences between modes are noise.
 - The judge is the same model that answers, which can make it lenient with itself. Use a
   stronger judge for serious comparisons.
+- The reference answers were trimmed after the first run with gpt-oss-120b. That run
+  marked 4 correct answers as wrong because the references held details the questions
+  never asked for (e.g. "plus public holidays"). The questions and evidence labels were
+  not changed.
+- Groq's free tier allows 8,000 tokens per minute. Use `--pace 25` there: questions
+  that hit the limit are retried by the SDK, and those are left out of the latency
+  percentiles.

@@ -228,9 +228,23 @@ the same (MRR 0.878): with 30 questions, one question is worth 3.3 points. Full 
 [`evals/results/retrieval.md`](evals/results/retrieval.md). CI fails if the default
 pipeline's recall@4 drops below 0.9.
 
-Answer quality (correctness, faithfulness, citation validity, refusals, latency, tokens)
-is measured by `python -m evals.run_eval --generation` with the configured LLM. Those
-numbers will be published here once they have been run against a real model.
+Answers on the same benchmark, all 38 questions, with the default Groq model
+`openai/gpt-oss-120b` and the default pipeline (hybrid + rerank, top 4 passages):
+
+| Metric | Result |
+| --- | ---: |
+| Answer correctness (LLM judge, 30 answerable questions) | 30 / 30 |
+| Faithfulness to the retrieved passages (LLM judge) | 30 / 30 |
+| Cites a passage that contains the evidence | 30 / 30 |
+| Citation quotes found word for word in the cited passage | 29 / 30 |
+| Correct refusals on unanswerable questions | 8 / 8 |
+| False refusals on answerable questions | 0 / 30 |
+| Latency per answer, p50 / p95 (end to end, incl. retrieval) | 1.19 s / 1.71 s |
+| Tokens per question, input / output | 958 / 215 |
+
+These are scores on a small, synthetic benchmark, not a general accuracy claim. The
+judge is the same model that answers, so all 38 answers were also checked by hand. Every
+verdict holds, with one nitpick: one answer added a "$" that the documents never state. Full results: [`evals/results/generation.md`](evals/results/generation.md).
 
 ## Development
 
