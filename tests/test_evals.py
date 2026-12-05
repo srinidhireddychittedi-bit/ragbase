@@ -24,6 +24,7 @@ from evals.metrics import (
 from evals.real import download
 from evals.run_eval import (
     DATASETS,
+    DEFAULT_GROQ_JUDGE,
     REAL_DATASET,
     Judge,
     RetryCounter,
@@ -31,6 +32,8 @@ from evals.run_eval import (
     build_index,
     evaluate_generation,
     evaluate_retrieval,
+    generation_markdown,
+    judge_settings,
     load_dataset,
     missing_evidence,
     retrieval_markdown,
@@ -213,6 +216,64 @@ def test_generation_eval_dry_run(corpus):
     assert q31["correct"] is None and q31["faithful"] is None  # nothing to grade
     assert q01["citations"] == 1
     assert q01["rate_limit_retries"] == 0
+
+
+def test_judge_retries_a_malformed_verdict():
+    llm = fake_model(
+        tool_reply("Verdict", {"reason": "forgot the verdict"}),  # invalid: no "passed"
+        tool_reply("Verdict", {"passed": True}),
+    )
+    judge = Judge(llm)
+    assert judge.correct("q", "ref", "answer") is True
+    assert judge.failures == 0
+
+    broken = Judge(fake_model(*[tool_reply("Verdict", {})] * 3))
+    assert broken.correct("q", "ref", "answer") is None
+    assert broken.failures == 1
+
+
+def test_judge_model_defaults_to_a_different_groq_model():
+    groq = Settings(_env_file=None, groq_api_key="test-key")
+    assert judge_settings(groq, None).groq_model == DEFAULT_GROQ_JUDGE != groq.groq_model
+    assert judge_settings(groq, "openai/gpt-oss-20b").groq_model == "openai/gpt-oss-20b"
+    assert groq.groq_model == "openai/gpt-oss-120b"  # the answer settings are unchanged
+
+    ollama = Settings(_env_file=None, llm_provider="ollama")
+    assert judge_settings(ollama, None) is ollama  # nothing else to assume is installed
+    assert judge_settings(ollama, "qwen3:8b").ollama_model == "qwen3:8b"
+
+
+def test_generation_markdown_names_both_models():
+    meta = {
+        "dataset": "real",
+        "questions": 5,
+        "answerable": 4,
+        "date": "2026-01-01",
+        "commit": "abc1234",
+        "answer_model": "Groq · a",
+        "judge_model": "Groq · b",
+    }
+    summary = dict.fromkeys(
+        [
+            "answer_correctness",
+            "faithfulness",
+            "citation_validity",
+            "cites_evidence",
+            "correct_refusal_rate",
+            "false_refusal_rate",
+            "fallback_rate",
+            "latency_p50_ms",
+            "latency_p95_ms",
+            "avg_input_tokens",
+            "avg_output_tokens",
+        ],
+        1.0,
+    ) | {"latency_questions": 5, "judge_failures": 0}
+    markdown = generation_markdown(meta, {"summary": summary})
+    assert "Answer model: `Groq · a`. Judge model: `Groq · b`." in markdown
+    assert "(the same model)" in generation_markdown(
+        {**meta, "judge_model": "Groq · a"}, {"summary": summary}
+    )
 
 
 def test_cites_evidence_counts_the_first_evidence_phrase(corpus):

@@ -61,8 +61,10 @@ Answers (`--generation`):
   real document collections. The comparison between modes is the useful part.
 - With 30 answerable questions, one question moves hit@k or recall@k by 3.3 points, so
   small differences between modes are noise.
-- The judge is the same model that answers, which can make it lenient with itself. Use a
-  stronger judge for serious comparisons.
+- The judge is an LLM. By default it is a different model from a different vendor
+  (`--judge-model`, default `qwen/qwen3.8-27b` on Groq), so it isn't grading its own
+  model family. With Ollama, pass `--judge-model`, or the answer model judges itself.
+  Both model names are written into the results.
 - The reference answers were trimmed after the first run with gpt-oss-120b. That run
   marked 4 correct answers as wrong because the references held details the questions
   never asked for (e.g. "plus public holidays"). The questions and evidence labels were

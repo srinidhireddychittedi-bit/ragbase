@@ -7,10 +7,14 @@
 
 Datasets: ``fictional`` (default) generates 10 invented documents, so no model knows
 the answers; ``real`` downloads 10 public papers, standards and manuals (see
-evals/real/). Retrieval needs only the local embedding and reranking models (downloaded
-once into the data dir). Generation uses the LLM configured as for the app (Ollama, or Groq when
-GROQ_API_KEY is set) both to answer and, as a judge, to grade correctness and
-faithfulness. Results are written to evals/results/<dataset>/ as JSON and Markdown.
+evals/real/). Retrieval needs only the local embedding and reranking models
+(downloaded once into the data dir).
+
+Generation answers with the LLM configured as for the app (Ollama, or Groq when
+GROQ_API_KEY is set) and grades correctness and faithfulness with a separate judge
+model (--judge-model; on Groq the default is a different vendor's model, so the judge
+isn't grading its own model family). Results are written to evals/results/<dataset>/
+as JSON and Markdown.
 """
 
 from __future__ import annotations
@@ -48,7 +52,7 @@ from evals.metrics import (
 from evals.real.download import download_all
 from ragbase.bm25 import BM25Index
 from ragbase.chain import QAChain, QAResult, format_context
-from ragbase.config import Settings
+from ragbase.config import LLMProvider, Settings
 from ragbase.embeddings import Embedder, FastEmbedder
 from ragbase.ingestor import Ingestor
 from ragbase.retriever import FlashRankReranker, HybridSearcher, Reranker, VectorSearcher
@@ -60,6 +64,9 @@ DATASET = EVALS_DIR / "dataset.jsonl"
 REAL_DATASET = EVALS_DIR / "real" / "questions.jsonl"
 RESULTS_DIR = EVALS_DIR / "results"
 LLM_CONTEXT_K = 4  # the default pipeline sends the top 4 reranked passages to the LLM
+# Default judge on Groq: a different vendor than the default answer model
+# (openai/gpt-oss-120b), to avoid a judge favouring answers from its own model family.
+DEFAULT_GROQ_JUDGE = "qwen/qwen3.8-27b"
 
 
 @dataclass
@@ -209,8 +216,10 @@ def evaluate_retrieval(
 
 
 class Verdict(BaseModel):
-    reason: str = Field(description="One sentence explaining the verdict.")
+    # passed comes first and reason is optional: smaller judge models sometimes drop
+    # the second field, and the verdict is the part that matters.
     passed: bool
+    reason: str = Field(default="", description="One sentence explaining the verdict.")
 
 
 _CORRECTNESS = ChatPromptTemplate.from_messages(
@@ -245,18 +254,33 @@ _FAITHFULNESS = ChatPromptTemplate.from_messages(
 
 
 class Judge:
-    """LLM-as-judge for correctness and faithfulness (returns None if the judge fails)."""
+    """LLM-as-judge for correctness and faithfulness (returns None if the judge fails).
 
-    def __init__(self, llm: BaseChatModel) -> None:
-        self._grader = llm.with_structured_output(Verdict)
+    ``method`` is passed to ``with_structured_output`` ("json_schema" for real judges:
+    on Groq it is more reliable than tool calling for some models). A malformed verdict
+    is retried up to ``attempts`` times in total.
+    """
+
+    def __init__(self, llm: BaseChatModel, method: str | None = None, attempts: int = 3) -> None:
+        self._grader = (
+            llm.with_structured_output(Verdict, method=method)
+            if method
+            else llm.with_structured_output(Verdict)
+        )
+        self.attempts = attempts
+        self.failures = 0
 
     def _ask(self, prompt: ChatPromptTemplate, **values: str) -> bool | None:
-        try:
-            verdict = self._grader.invoke(prompt.format_messages(**values))
-        except Exception as error:  # a broken judge call shouldn't stop the whole run
-            print(f"  judge failed: {error}", file=sys.stderr)
-            return None
-        return verdict.passed if isinstance(verdict, Verdict) else None
+        for attempt in range(1, self.attempts + 1):
+            try:
+                verdict = self._grader.invoke(prompt.format_messages(**values))
+            except Exception as error:  # a broken judge call shouldn't stop the whole run
+                print(f"  judge attempt {attempt} failed: {error}", file=sys.stderr)
+                continue
+            if isinstance(verdict, Verdict):
+                return verdict.passed
+        self.failures += 1
+        return None
 
     def correct(self, question: str, reference: str, answer: str) -> bool | None:
         return self._ask(_CORRECTNESS, question=question, reference=reference, answer=answer)
@@ -377,6 +401,7 @@ def evaluate_generation(
         "correct_refusal_rate": mean([not r["answered"] for r in unanswerable]),
         "false_refusal_rate": mean([not r["answered"] for r in answerable]),
         "fallback_rate": mean([r["fallback"] for r in rows]),
+        "judge_failures": judge.failures,
         "latency_p50_ms": percentile(latencies, 50),
         "latency_p95_ms": percentile(latencies, 95),
         "latency_questions": len(latencies),
@@ -476,7 +501,23 @@ def retrieval_markdown(meta: dict, retrieval: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def generation_markdown(meta: dict, generation: dict, model: str) -> str:
+def judge_settings(settings: Settings, judge_model: str | None) -> Settings:
+    """Settings for the judge: same provider as the answers, a different model."""
+    groq = settings.resolved_provider is LLMProvider.GROQ
+    if judge_model is None:
+        if not groq:
+            # Ollama has no model we can assume is installed besides the answer model.
+            print(
+                "warning: no --judge-model given, so the answer model also judges",
+                file=sys.stderr,
+            )
+            return settings
+        judge_model = DEFAULT_GROQ_JUDGE
+    field = "groq_model" if groq else "ollama_model"
+    return settings.model_copy(update={field: judge_model})
+
+
+def generation_markdown(meta: dict, generation: dict) -> str:
     s = generation["summary"]
     rows = [
         (
@@ -492,6 +533,7 @@ def generation_markdown(meta: dict, generation: dict, model: str) -> str:
         ("Correct refusals (unanswerable questions)", _fmt(s["correct_refusal_rate"], True)),
         ("False refusals (answerable questions)", _fmt(s["false_refusal_rate"], True)),
         ("Malformed replies (fallback answer used)", _fmt(s["fallback_rate"], True)),
+        ("Judge calls that failed after retries", str(s["judge_failures"])),
         (
             f"Latency p50 / p95 (ms, end to end; {s['latency_questions']} questions "
             "without rate-limit retries)",
@@ -505,7 +547,9 @@ def generation_markdown(meta: dict, generation: dict, model: str) -> str:
     lines = [
         f"# Answer evaluation: {meta.get('dataset', 'fictional')} dataset",
         "",
-        f"Model: `{model}` (also the judge). {meta['questions']} questions "
+        f"Answer model: `{meta['answer_model']}`. Judge model: `{meta['judge_model']}`"
+        + (" (the same model)" if meta["answer_model"] == meta["judge_model"] else "")
+        + f". {meta['questions']} questions "
         f"({meta['questions'] - meta['answerable']} unanswerable). Run on {meta['date']}, "
         f"commit `{meta['commit']}`.",
         "",
@@ -534,6 +578,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument(
         "--pace", type=float, default=0.0, help="seconds to wait between questions (API limits)"
+    )
+    parser.add_argument(
+        "--judge-model",
+        help=f"model that grades the answers, on the same provider (Groq default: "
+        f"{DEFAULT_GROQ_JUDGE})",
     )
     parser.add_argument("--no-rerank", action="store_true", help="skip the reranked modes")
     parser.add_argument("--output-dir", type=Path, help="default: evals/results/<dataset>/")
@@ -584,10 +633,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             llm = create_llm(settings)
             pipeline = build_pipeline(corpus.files, settings, corpus.store, llm=llm)
-            print(f"Generation with {describe_llm(settings)}")
-            generation = evaluate_generation(questions, pipeline.qa, Judge(llm), pace_s=args.pace)
-            meta = {**meta, "llm": describe_llm(settings)}
-            markdown = generation_markdown(meta, generation, describe_llm(settings))
+            judge_config = judge_settings(settings, args.judge_model)
+            judge = Judge(create_llm(judge_config), method="json_schema")
+            meta = {
+                **meta,
+                "answer_model": describe_llm(settings),
+                "judge_model": describe_llm(judge_config),
+            }
+            print(f"Generation with {meta['answer_model']}, judged by {meta['judge_model']}")
+            generation = evaluate_generation(questions, pipeline.qa, judge, pace_s=args.pace)
+            markdown = generation_markdown(meta, generation)
             write("generation", {"meta": meta, **generation}, markdown, output_dir)
             print(markdown)
 
