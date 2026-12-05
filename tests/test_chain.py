@@ -85,3 +85,9 @@ def test_invalid_citations():
     text = "Penguins live in Antarctica [1][2]. Also see [5] and [0]. Not a cite: [a]."
     assert invalid_citations(text, source_count=2) == [0, 5]
     assert invalid_citations("No citations.", source_count=0) == []
+
+
+def test_without_rewriter_the_question_is_the_search_query():
+    llm = GenericFakeChatModel(messages=iter([AIMessage(content="ok")]))
+    answer = QAChain(llm, StaticRetriever(DOCS)).stream("Where do penguins live?")
+    assert answer.search_query == "Where do penguins live?"

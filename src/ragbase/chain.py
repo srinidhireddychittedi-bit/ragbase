@@ -12,6 +12,7 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 
+from ragbase.query_rewriter import QueryRewriter
 from ragbase.retriever import Retriever
 
 SYSTEM_PROMPT = """You are a helpful assistant that answers questions about the user's documents.
@@ -79,29 +80,46 @@ def invalid_citations(text: str, source_count: int) -> list[int]:
 @dataclass
 class Answer:
     sources: list[Document]
+    search_query: str
+    """The query used for retrieval: the question itself, or its standalone rewrite."""
     tokens: Iterator[str] = field(repr=False)
 
 
 class QAChain:
-    def __init__(self, llm: BaseChatModel, retriever: Retriever, history_messages: int = 6):
+    def __init__(
+        self,
+        llm: BaseChatModel,
+        retriever: Retriever,
+        history_messages: int = 6,
+        rewriter: QueryRewriter | None = None,
+    ):
         self.retriever = retriever
         self.history_messages = history_messages
+        self.rewriter = rewriter
         self._chain = _PROMPT | llm | StrOutputParser()
 
+    def _recent(self, history: Sequence[dict]) -> list[dict]:
+        return list(history)[-self.history_messages :] if self.history_messages > 0 else []
+
     def _inputs(self, question: str, history: Sequence[dict], sources: list[Document]) -> dict:
-        recent = list(history)[-self.history_messages :] if self.history_messages > 0 else []
         return {
             "context": format_context(sources),
-            "history": to_messages(recent),
+            "history": to_messages(self._recent(history)),
             "question": question,
         }
 
+    def _retrieve(self, question: str, history: Sequence[dict]) -> tuple[str, list[Document]]:
+        query = question
+        if self.rewriter is not None:
+            query = self.rewriter.rewrite(question, self._recent(history))
+        return query, self.retriever.retrieve(query)
+
     def stream(self, question: str, history: Sequence[dict] = ()) -> Answer:
         """Retrieve sources, then return them together with a stream of answer tokens."""
-        sources = self.retriever.retrieve(question)
+        query, sources = self._retrieve(question, history)
         tokens = self._chain.stream(self._inputs(question, history, sources))
-        return Answer(sources=sources, tokens=tokens)
+        return Answer(sources=sources, search_query=query, tokens=tokens)
 
     def invoke(self, question: str, history: Sequence[dict] = ()) -> tuple[str, list[Document]]:
-        sources = self.retriever.retrieve(question)
+        _, sources = self._retrieve(question, history)
         return self._chain.invoke(self._inputs(question, history, sources)), sources

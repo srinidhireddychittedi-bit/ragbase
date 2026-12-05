@@ -170,6 +170,8 @@ def main() -> None:
             with st.status(random.choice(LOADING_MESSAGES), state="running") as status:
                 answer = chain.stream(question, history=history)
                 label = f"Found {len(answer.sources)} relevant passage(s)"
+                if answer.search_query != question:
+                    label += f" for “{answer.search_query}”"
                 status.update(label=label, state="complete")
             text = st.write_stream(answer.tokens)
         except Exception as error:

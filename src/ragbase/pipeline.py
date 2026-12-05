@@ -10,6 +10,7 @@ from ragbase.config import RetrievalMode, Settings
 from ragbase.embeddings import FastEmbedder
 from ragbase.ingestor import Ingestor, IngestResult
 from ragbase.model import create_llm
+from ragbase.query_rewriter import LLMQueryRewriter
 from ragbase.retriever import (
     FlashRankReranker,
     HybridSearcher,
@@ -64,4 +65,6 @@ def build_chain(
         top_n=settings.rerank_top_n,
         llm_filter=LLMRelevanceFilter(llm) if settings.llm_filter_enabled else None,
     )
-    return QAChain(llm, retriever, history_messages=settings.history_messages), result
+    rewriter = LLMQueryRewriter(llm) if settings.query_rewrite_enabled else None
+    chain = QAChain(llm, retriever, history_messages=settings.history_messages, rewriter=rewriter)
+    return chain, result
