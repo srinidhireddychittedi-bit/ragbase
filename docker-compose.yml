@@ -1,0 +1,56 @@
+# The UI and the API share one Qdrant server and one data volume (uploads, SQLite).
+#
+#   docker compose up --build                     # with GROQ_API_KEY in .env
+#   docker compose --profile ollama up --build    # fully local, with Ollama
+#   docker compose exec ollama ollama pull llama3.1:8b   # once, for the Ollama profile
+#
+# UI: http://localhost:8501   API: http://localhost:8000/docs
+# Settings come from .env (see .env.example); RAGBASE_API_KEY enables API writes.
+
+x-ragbase: &ragbase
+  build: .
+  image: ragbase:latest
+  env_file:
+    - path: .env
+      required: false
+  environment: &ragbase-env
+    RAGBASE_QDRANT_URL: http://qdrant:6333
+    RAGBASE_OLLAMA_BASE_URL: http://ollama:11434
+  volumes:
+    - ragbase-data:/data
+  depends_on:
+    - qdrant
+  restart: unless-stopped
+
+services:
+  app:
+    <<: *ragbase
+    ports:
+      - "8501:8501"
+
+  api:
+    <<: *ragbase
+    command: ["uvicorn", "ragbase.api:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: *ragbase-env
+      RAGBASE_HEALTHCHECK_URL: http://127.0.0.1:8000/health
+    ports:
+      - "8000:8000"
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.3
+    volumes:
+      - qdrant-data:/qdrant/storage
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:0.40.21
+    profiles: ["ollama"]
+    volumes:
+      - ollama-models:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  ragbase-data:
+  qdrant-data:
+  ollama-models:

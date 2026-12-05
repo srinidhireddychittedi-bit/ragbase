@@ -1,0 +1,20 @@
+# Keep the build context small and free of secrets and local data.
+.git
+.github
+.env
+.env.*
+!.env.example
+.ragbase
+.venv
+venv
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.ruff_cache
+.mypy_cache
+tests
+evals
+*.db
+*.pdf
+Dockerfile
+docker-compose.yml
