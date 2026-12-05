@@ -78,7 +78,7 @@ Copy `.env.example` to `.env` and add your key:
 GROQ_API_KEY=YOUR_API_KEY
 ```
 
-When the key is set, RagBase uses Groq (`llama-3.3-70b-versatile` by default). Set
+When the key is set, RagBase uses Groq (`openai/gpt-oss-120b` by default). Set
 `RAGBASE_LLM_PROVIDER=ollama` to keep using Ollama anyway.
 
 ## Architecture
@@ -134,7 +134,7 @@ Set any of these in the environment or in `.env` (see [`.env.example`](.env.exam
 | `RAGBASE_OLLAMA_MODEL` | `llama3.1:8b` | Ollama model name |
 | `RAGBASE_OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server |
 | `GROQ_API_KEY` | | Groq API key |
-| `RAGBASE_GROQ_MODEL` | `llama-3.3-70b-versatile` | Groq model name |
+| `RAGBASE_GROQ_MODEL` | `openai/gpt-oss-120b` | Groq model name ([available models](https://console.groq.com/docs/models)) |
 | `RAGBASE_TEMPERATURE` | `0.0` | Sampling temperature |
 | `RAGBASE_REQUEST_TIMEOUT` | `120` | Seconds before an LLM call times out |
 | `RAGBASE_MAX_UPLOAD_MB` / `RAGBASE_MAX_PAGES` | `50` / `500` | Per-file upload limits |

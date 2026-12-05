@@ -20,6 +20,12 @@ def friendly_error(error: BaseException, settings: Settings) -> str:
         return f"Groq did not answer within {settings.request_timeout:.0f} seconds. Try again."
     if isinstance(error, groq.APIConnectionError):
         return "Could not reach the Groq API. Check your internet connection."
+    if isinstance(error, groq.NotFoundError):
+        # Groq retires models over time; the 404 then names the configured model.
+        return (
+            f"Groq doesn't offer the model '{settings.groq_model}' (it may have been retired). "
+            "Set RAGBASE_GROQ_MODEL to a current model: https://console.groq.com/docs/models"
+        )
     if isinstance(error, groq.APIStatusError):
         return f"The Groq API returned an error (HTTP {error.status_code}). Try again later."
 

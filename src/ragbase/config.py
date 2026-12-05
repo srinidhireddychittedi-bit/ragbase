@@ -43,7 +43,7 @@ class Settings(BaseSettings):
     )
     ollama_model: str = Field(default="llama3.1:8b", min_length=1)
     ollama_base_url: str = "http://localhost:11434"
-    groq_model: str = Field(default="llama-3.3-70b-versatile", min_length=1)
+    groq_model: str = Field(default="openai/gpt-oss-120b", min_length=1)
     groq_api_key: SecretStr | None = Field(
         default=None,
         validation_alias=AliasChoices("GROQ_API_KEY", "RAGBASE_GROQ_API_KEY"),

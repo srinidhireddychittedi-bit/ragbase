@@ -31,6 +31,7 @@ def groq_error(cls, status):
         ),
         (groq_error(groq.AuthenticationError, 401), "GROQ_API_KEY"),
         (groq_error(groq.RateLimitError, 429), "rate limit"),
+        (groq_error(groq.NotFoundError, 404), "RAGBASE_GROQ_MODEL"),
         (groq.APIConnectionError(request=REQUEST), "internet connection"),
         (groq.APITimeoutError(request=REQUEST), "within 120 seconds"),
         (RuntimeError("boom"), "RuntimeError"),
