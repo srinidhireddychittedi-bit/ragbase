@@ -33,7 +33,7 @@ def friendly_error(error: BaseException, settings: Settings) -> str:
         return (
             f"The Ollama model '{settings.ollama_model}' can't call tools, which agent mode "
             "needs. Turn agent mode off, or use a tool-capable model such as llama3.1:8b "
-            "or qwen2.5:7b (RAGBASE_OLLAMA_MODEL)."
+            "(the default) or qwen2.5:7b (RAGBASE_OLLAMA_MODEL)."
         )
     if isinstance(error, ollama.ResponseError):
         return f"Ollama returned an error: {error.error}"

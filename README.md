@@ -36,10 +36,10 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e .
 ```
 
-Fetch the LLM (`gemma2:9b` by default) and start Ollama:
+Fetch the LLM (`llama3.1:8b` by default; it supports the tool calling that agent mode needs) and start Ollama:
 
 ```sh
-ollama pull gemma2:9b
+ollama pull llama3.1:8b
 ollama serve
 ```
 
@@ -108,7 +108,7 @@ Set any of these in the environment or in `.env` (see [`.env.example`](.env.exam
 | Variable | Default | Description |
 | --- | --- | --- |
 | `RAGBASE_LLM_PROVIDER` | auto | `ollama` or `groq`; auto picks Groq when `GROQ_API_KEY` is set |
-| `RAGBASE_OLLAMA_MODEL` | `gemma2:9b` | Ollama model name |
+| `RAGBASE_OLLAMA_MODEL` | `llama3.1:8b` | Ollama model name |
 | `RAGBASE_OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server |
 | `GROQ_API_KEY` | | Groq API key |
 | `RAGBASE_GROQ_MODEL` | `llama-3.3-70b-versatile` | Groq model name |

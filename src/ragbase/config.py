@@ -41,7 +41,7 @@ class Settings(BaseSettings):
         default=None,
         description="ollama or groq. When unset, Groq is used if GROQ_API_KEY is set.",
     )
-    ollama_model: str = Field(default="gemma2:9b", min_length=1)
+    ollama_model: str = Field(default="llama3.1:8b", min_length=1)
     ollama_base_url: str = "http://localhost:11434"
     groq_model: str = Field(default="llama-3.3-70b-versatile", min_length=1)
     groq_api_key: SecretStr | None = Field(
