@@ -29,6 +29,12 @@ def friendly_error(error: BaseException, settings: Settings) -> str:
             f"Ollama doesn't have the model '{settings.ollama_model}'. "
             f"Run `ollama pull {settings.ollama_model}` and try again."
         )
+    if isinstance(error, ollama.ResponseError) and "does not support tools" in str(error):
+        return (
+            f"The Ollama model '{settings.ollama_model}' can't call tools, which agent mode "
+            "needs. Turn agent mode off, or use a tool-capable model such as llama3.1:8b "
+            "or qwen2.5:7b (RAGBASE_OLLAMA_MODEL)."
+        )
     if isinstance(error, ollama.ResponseError):
         return f"Ollama returned an error: {error.error}"
 

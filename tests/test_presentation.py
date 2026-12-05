@@ -2,6 +2,7 @@ import json
 
 from langchain_core.documents import Document
 
+from ragbase.agent import ToolCallRecord
 from ragbase.chain import QAResult
 from ragbase.presentation import result_to_message
 from ragbase.schemas import Answer, Citation
@@ -25,6 +26,7 @@ def test_result_to_message_is_json_serialisable_and_marks_cited_sources():
         sources=sources,
         search_query="where do penguins live",
         dropped_citations=[5],
+        tool_calls=[ToolCallRecord("search_documents", {"query": "x"}, "[1] ...", 3.2)],
     )
     message = result_to_message(result)
     json.dumps(message)  # storable as-is
@@ -32,4 +34,4 @@ def test_result_to_message_is_json_serialisable_and_marks_cited_sources():
     assert message["sources"][0]["quote"] == "Penguins live"
     assert message["sources"][1]["label"] == "b.pdf p.4"
     assert any("[5]" in w for w in message["warnings"])
-    assert message["tool_calls"] == []
+    assert message["tool_calls"][0]["name"] == "search_documents"

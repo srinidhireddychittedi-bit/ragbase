@@ -23,6 +23,12 @@ def groq_error(cls, status):
         (httpx.ConnectError("[Errno 61] Connection refused"), "ollama serve"),
         (httpx.ReadTimeout("timed out"), "within 120 seconds"),
         (ollama.ResponseError("model 'gemma2:9b' not found", 404), "ollama pull gemma2:9b"),
+        (
+            ollama.ResponseError(
+                "registry.ollama.ai/library/gemma2:9b does not support tools", 400
+            ),
+            "agent mode",
+        ),
         (groq_error(groq.AuthenticationError, 401), "GROQ_API_KEY"),
         (groq_error(groq.RateLimitError, 429), "rate limit"),
         (groq.APIConnectionError(request=REQUEST), "internet connection"),

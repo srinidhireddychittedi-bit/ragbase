@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     reranker_model: str = "ms-marco-MiniLM-L-12-v2"
     rerank_top_n: int = Field(default=4, gt=0)
     llm_filter_enabled: bool = False
+    agent_max_tool_calls: int = Field(default=5, ge=1, le=10)
     query_rewrite_enabled: bool = Field(
         default=True,
         description="Rewrite follow-up questions into standalone search queries.",

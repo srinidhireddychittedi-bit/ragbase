@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from ragbase.agent import DocumentAgent, DocumentLibrary
 from ragbase.bm25 import BM25Index
 from ragbase.chain import QAChain
 from ragbase.config import RetrievalMode, Settings
@@ -51,13 +52,15 @@ class RagPipeline:
     """Everything needed to answer questions about one set of loaded files."""
 
     qa: QAChain
+    agent: DocumentAgent
     ingest: IngestResult
 
 
 def build_pipeline(
     files: Iterable[StoredFile], settings: Settings, store: VectorStore
 ) -> RagPipeline:
-    """Index any new files and build the QA chain, scoped to exactly these files."""
+    """Index any new files and build the QA chain and agent, scoped to exactly these files."""
+    files = list(files)
     ingestor = Ingestor(
         store, settings.chunk_size, settings.chunk_overlap, max_pages=settings.max_pages
     )
@@ -76,4 +79,13 @@ def build_pipeline(
     )
     rewriter = LLMQueryRewriter(llm) if settings.query_rewrite_enabled else None
     qa = QAChain(llm, retriever, history_messages=settings.history_messages, rewriter=rewriter)
-    return RagPipeline(qa=qa, ingest=result)
+    indexed_hashes = set(result.file_hashes)  # excludes files without text
+    indexed = [f for f in files if f.sha256 in indexed_hashes]
+    agent = DocumentAgent(
+        llm,
+        retriever,
+        DocumentLibrary(indexed, max_pages=settings.max_pages),
+        answerer=qa,
+        max_tool_calls=settings.agent_max_tool_calls,
+    )
+    return RagPipeline(qa=qa, agent=agent, ingest=result)

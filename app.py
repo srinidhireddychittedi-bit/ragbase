@@ -46,7 +46,7 @@ def get_store(_settings: Settings) -> VectorStore:
 def load_pipeline(
     files: tuple[tuple[str, str, str], ...], _settings: Settings, _store: VectorStore
 ) -> RagPipeline:
-    """Build (and cache) the QA chain for a set of stored files.
+    """Build (and cache) the QA chain and agent for a set of stored files.
 
     ``files`` holds ``(sha256, path, display_name)`` triples, so the cache key is
     the content of the documents. Arguments starting with an underscore are not
@@ -98,6 +98,13 @@ def sidebar(settings: Settings) -> list:
         st.caption("Private chat with your documents")
         uploaded = st.file_uploader("Upload PDF files", type=["pdf"], accept_multiple_files=True)
         st.caption(f"Up to {settings.max_upload_mb:.0f} MB and {settings.max_pages} pages per file")
+        st.toggle(
+            "Agent mode",
+            key="agent_mode",
+            help="Let the model call tools (search, read a page, list or summarize "
+            f"documents; up to {settings.agent_max_tool_calls} calls). Slower; needs a "
+            "model that supports tool calling.",
+        )
         st.button("New conversation", on_click=reset_conversation, width="stretch")
         st.divider()
         st.caption(f"Model: {describe_llm(settings)}")
@@ -189,12 +196,17 @@ def main() -> None:
         st.markdown(question)
 
     with st.chat_message("assistant", avatar=AVATARS["assistant"]):
+        agent_mode = st.session_state.get("agent_mode", False)
         try:
             with st.status(random.choice(LOADING_MESSAGES), state="running") as status:
-                result = pipeline.qa.ask(question, history=history)
-                label = f"Found {len(result.sources)} relevant passage(s)"
-                if result.search_query != question:
-                    label += f" for “{result.search_query}”"
+                if agent_mode:
+                    result = pipeline.agent.ask(question, history=history)
+                    label = f"Made {len(result.tool_calls)} tool call(s)"
+                else:
+                    result = pipeline.qa.ask(question, history=history)
+                    label = f"Found {len(result.sources)} relevant passage(s)"
+                    if result.search_query != question:
+                        label += f" for “{result.search_query}”"
                 status.update(label=label, state="complete")
         except Exception as error:
             logger.exception("Failed to answer question")
