@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import platform
 import subprocess
 import sys
@@ -183,10 +184,11 @@ _CORRECTNESS = ChatPromptTemplate.from_messages(
         (
             "system",
             "You grade answers to questions about a set of documents. Compare the candidate "
-            "answer with the reference answer. passed=true if the candidate states the key "
-            "facts of the reference (wording may differ; extra correct detail is fine). "
-            "passed=false if it contradicts the reference, misses a key fact, or declines "
-            "to answer.",
+            "answer with the reference answer. passed=true if the candidate answers what "
+            "the question asks with the same facts as the reference (wording may differ; "
+            "extra correct detail is fine, and reference details the question does not ask "
+            "for are optional). passed=false if it contradicts the reference, misses "
+            "something the question asks for, or declines to answer.",
         ),
         (
             "human",
@@ -238,16 +240,56 @@ def _tokens(usage: dict[str, Any]) -> tuple[int, int]:
 
 def _cites_evidence(result: QAResult, evidence: Sequence[str]) -> bool:
     cited = [result.sources[c.source_id - 1].page_content for c in result.answer.citations]
-    return any(any(hits) for hits in evidence_hits(cited, evidence))
+    # Each element is a set of evidence indexes: test for non-empty sets, not for their
+    # members (``any({0})`` is False, because evidence index 0 is falsy).
+    return any(hits for hits in evidence_hits(cited, evidence))
 
 
-def evaluate_generation(questions: Sequence[Question], qa: QAChain, judge: Judge) -> dict[str, Any]:
+class RetryCounter(logging.Handler):
+    """Counts HTTP retries logged by the Groq / OpenAI SDKs (mostly 429 rate limits).
+
+    A retried call includes the SDK's wait in its latency, so those questions are
+    left out of the latency percentiles instead of being reported as model speed.
+    """
+
+    LOGGERS = ("groq._base_client", "openai._base_client")
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.INFO)
+        self.count = 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.getMessage().startswith("Retrying request"):
+            self.count += 1
+
+    def __enter__(self) -> RetryCounter:
+        for name in self.LOGGERS:
+            logger = logging.getLogger(name)
+            logger.addHandler(self)
+            logger.setLevel(logging.INFO)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        for name in self.LOGGERS:
+            logging.getLogger(name).removeHandler(self)
+
+
+def evaluate_generation(
+    questions: Sequence[Question], qa: QAChain, judge: Judge, pace_s: float = 0.0
+) -> dict[str, Any]:
+    """Answer and grade every question.
+
+    ``pace_s`` waits between questions to stay under an API's tokens-per-minute limit
+    (Groq's free tier allows 8,000 tokens per minute).
+    """
     from langchain_core.callbacks import get_usage_metadata_callback
 
     rows = []
-    for q in questions:
+    for i, q in enumerate(questions):
+        if pace_s and i:
+            time.sleep(pace_s)
         start = time.perf_counter()
-        with get_usage_metadata_callback() as usage:
+        with RetryCounter() as retries, get_usage_metadata_callback() as usage:
             result = qa.ask(q.question)
         latency_ms = (time.perf_counter() - start) * 1000
         input_tokens, output_tokens = _tokens(usage.usage_metadata)
@@ -274,6 +316,7 @@ def evaluate_generation(questions: Sequence[Question], qa: QAChain, judge: Judge
             "faithful": None,
             "fallback": result.fallback,
             "latency_ms": round(latency_ms, 1),
+            "rate_limit_retries": retries.count,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
         }
@@ -291,7 +334,7 @@ def evaluate_generation(questions: Sequence[Question], qa: QAChain, judge: Judge
 
     answerable = [r for r in rows if r["expected_answerable"]]
     unanswerable = [r for r in rows if not r["expected_answerable"]]
-    latencies = [r["latency_ms"] for r in rows]
+    latencies = [r["latency_ms"] for r in rows if not r["rate_limit_retries"]]
     summary = {
         "answer_correctness": mean([r["correct"] for r in answerable]),
         "faithfulness": mean([r["faithful"] for r in rows if r["answered"]]),
@@ -302,6 +345,7 @@ def evaluate_generation(questions: Sequence[Question], qa: QAChain, judge: Judge
         "fallback_rate": mean([r["fallback"] for r in rows]),
         "latency_p50_ms": percentile(latencies, 50),
         "latency_p95_ms": percentile(latencies, 95),
+        "latency_questions": len(latencies),
         "avg_input_tokens": mean([r["input_tokens"] for r in rows]),
         "avg_output_tokens": mean([r["output_tokens"] for r in rows]),
     }
@@ -412,7 +456,8 @@ def generation_markdown(meta: dict, generation: dict, model: str) -> str:
         ("False refusals (answerable questions)", _fmt(s["false_refusal_rate"], True)),
         ("Malformed replies (fallback answer used)", _fmt(s["fallback_rate"], True)),
         (
-            "Latency p50 / p95 (ms, end to end)",
+            f"Latency p50 / p95 (ms, end to end; {s['latency_questions']} questions "
+            "without rate-limit retries)",
             f"{_fmt(s['latency_p50_ms'])} / {_fmt(s['latency_p95_ms'])}",
         ),
         (
@@ -448,6 +493,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
         "--generation", action="store_true", help="also evaluate answers (needs an LLM)"
+    )
+    parser.add_argument(
+        "--pace", type=float, default=0.0, help="seconds to wait between questions (API limits)"
     )
     parser.add_argument("--no-rerank", action="store_true", help="skip the reranked modes")
     parser.add_argument("--output-dir", type=Path, default=RESULTS_DIR)
@@ -492,7 +540,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             llm = create_llm(settings)
             pipeline = build_pipeline(corpus.files, settings, corpus.store, llm=llm)
             print(f"Generation with {describe_llm(settings)}")
-            generation = evaluate_generation(questions, pipeline.qa, Judge(llm))
+            generation = evaluate_generation(questions, pipeline.qa, Judge(llm), pace_s=args.pace)
             meta = {**meta, "llm": describe_llm(settings)}
             markdown = generation_markdown(meta, generation, describe_llm(settings))
             write("generation", {"meta": meta, **generation}, markdown, args.output_dir)

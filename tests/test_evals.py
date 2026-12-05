@@ -4,6 +4,7 @@ No models are downloaded: the corpus is indexed with the hashing test embedder a
 the LLM and judge are scripted fakes.
 """
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,8 @@ from evals.metrics import (
 )
 from evals.run_eval import (
     Judge,
+    RetryCounter,
+    _cites_evidence,
     build_index,
     evaluate_generation,
     evaluate_retrieval,
@@ -28,9 +31,10 @@ from evals.run_eval import (
     run_metadata,
     search_modes,
 )
-from ragbase.chain import QAChain
+from ragbase.chain import QAChain, validate_answer
 from ragbase.config import Settings
 from ragbase.retriever import Retriever, VectorSearcher
+from ragbase.schemas import Answer, Citation
 from tests.helpers import HashEmbedder, answer_reply, fake_model, tool_reply
 
 # --- metrics ---------------------------------------------------------------------------
@@ -142,3 +146,26 @@ def test_generation_eval_dry_run(corpus):
     q01, q31 = result["questions"]
     assert q31["correct"] is None and q31["faithful"] is None  # nothing to grade
     assert q01["citations"] == 1
+    assert q01["rate_limit_retries"] == 0
+
+
+def test_cites_evidence_counts_the_first_evidence_phrase(corpus):
+    # Regression: evidence index 0 is falsy, so any({0}) wrongly said "not cited".
+    passage = next(c for c in corpus.chunks if "27 days of paid annual leave" in c.page_content)
+    answer = Answer(
+        answer="27 days [1].",
+        citations=[Citation(source_id=1, file="x", page=1, quote="27 days")],
+        confidence="high",
+        answerable=True,
+    )
+    result = validate_answer(answer, [passage])
+    assert _cites_evidence(result, ["27 days of paid annual leave"])
+    assert not _cites_evidence(result, ["E-214"])
+
+
+def test_retry_counter_counts_sdk_retry_logs():
+    log = logging.getLogger("groq._base_client")
+    with RetryCounter() as retries:
+        log.info("Retrying request to %s in %f seconds", "/chat/completions", 1.0)
+        log.info("Sending HTTP Request")
+    assert retries.count == 1
