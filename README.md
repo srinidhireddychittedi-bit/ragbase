@@ -2,17 +2,21 @@
 
 > Completely local RAG with a chat UI. Upload PDFs, ask questions, get answers with cited sources.
 
-RagBase extracts the text from your PDFs, indexes it in an in-memory vector database, and
+RagBase extracts the text from your PDFs, indexes it in a local Qdrant vector database, and
 answers questions with a local LLM (Ollama) or, optionally, the Groq API. Nothing leaves your
 machine unless you choose Groq.
 
 ## Features
 
 - Chat with one or more PDFs at once, with conversation memory
+- Hybrid retrieval: BM25 keyword search + vector search, fused with Reciprocal Rank Fusion,
+  then reranked with FlashRank
+- Follow-up questions ("what about page 3?") are rewritten into standalone search queries
 - Answers cite their sources as `[1]`, `[2]`, and each answer lists the file and page it came from
 - Runs fully locally: Ollama for the LLM, FastEmbed for embeddings, FlashRank for reranking
 - Optional Groq API for fast hosted inference (used automatically when `GROQ_API_KEY` is set)
-- Re-uploading the same files reuses the existing index instead of rebuilding it
+- Persistent index keyed by file content hash: restarts and re-uploads never re-embed
+  unchanged documents
 - Every setting is configurable through environment variables or a `.env` file
 - Tested: the test suite runs without downloading any model or calling an LLM
 
@@ -56,16 +60,18 @@ When the key is set, RagBase uses Groq (`llama-3.3-70b-versatile` by default). S
 ## Architecture
 
 ```
-PDFs ──► Ingestor ──► Qdrant (in memory)
+PDFs ──► Ingestor ──► Qdrant (on disk, chunks tagged with file SHA-256)
+          │  skip files whose hash is already indexed
           │  pypdfium2 text per page
           │  recursive character splitter
           │  FastEmbed embeddings
           ▼
-Question ──► Retriever ──► QA chain ──► streamed answer + sources
-              │ vector search (top k)      │ prompt with context, page labels
-              │ FlashRank rerank (top n)   │ and recent chat history
-              │ optional LLM relevance     │ Ollama or Groq
-              │ filter
+Question ──► Query rewriter ──► Retriever ──────────────► QA chain ──► streamed answer + sources
+              │ follow-up →      │ vector search (top k)    │ prompt with context, page labels
+              │ standalone query │ BM25 search (top k)      │ and recent chat history
+                                 │ Reciprocal Rank Fusion   │ Ollama or Groq
+                                 │ FlashRank rerank (top n)
+                                 │ optional LLM filter
 ```
 
 | Module | Purpose |
@@ -74,8 +80,11 @@ Question ──► Retriever ──► QA chain ──► streamed answer + sour
 | `src/ragbase/uploader.py` | Stores uploads under content-hashed, sanitized names |
 | `src/ragbase/ingestor.py` | PDF text extraction (with page numbers) and chunking |
 | `src/ragbase/embeddings.py` | FastEmbed wrapper |
-| `src/ragbase/vector_store.py` | Qdrant collection: add and search documents |
-| `src/ragbase/retriever.py` | Vector search → rerank → optional LLM filter |
+| `src/ragbase/vector_store.py` | Qdrant collection keyed by file hash: add, search, scope to files |
+| `src/ragbase/bm25.py` | BM25 keyword index in plain Python |
+| `src/ragbase/retriever.py` | Vector / hybrid (RRF) search → rerank → optional LLM filter |
+| `src/ragbase/query_rewriter.py` | Turns follow-up questions into standalone search queries |
+| `src/ragbase/errors.py` | Maps LLM/network failures to actionable messages |
 | `src/ragbase/model.py` | Creates the Ollama or Groq chat model |
 | `src/ragbase/chain.py` | Prompt, history handling and answer streaming |
 | `src/ragbase/pipeline.py` | Wires everything together |
@@ -93,15 +102,21 @@ Set any of these in the environment or in `.env` (see [`.env.example`](.env.exam
 | `GROQ_API_KEY` | | Groq API key |
 | `RAGBASE_GROQ_MODEL` | `llama-3.3-70b-versatile` | Groq model name |
 | `RAGBASE_TEMPERATURE` | `0.0` | Sampling temperature |
+| `RAGBASE_REQUEST_TIMEOUT` | `120` | Seconds before an LLM call times out |
+| `RAGBASE_MAX_UPLOAD_MB` / `RAGBASE_MAX_PAGES` | `50` / `500` | Per-file upload limits |
 | `RAGBASE_EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | Any FastEmbed text model |
 | `RAGBASE_CHUNK_SIZE` / `RAGBASE_CHUNK_OVERLAP` | `1024` / `128` | Chunking, in characters |
-| `RAGBASE_RETRIEVER_K` | `8` | Passages fetched from the vector store |
+| `RAGBASE_RETRIEVAL_MODE` | `hybrid` | `hybrid` (BM25 + vector, fused with RRF) or `vector` |
+| `RAGBASE_RRF_K` | `60` | Reciprocal Rank Fusion constant |
+| `RAGBASE_RETRIEVER_K` | `8` | Passages fetched by each search method before reranking |
 | `RAGBASE_RERANK_ENABLED` | `true` | Rerank passages with FlashRank |
 | `RAGBASE_RERANK_TOP_N` | `4` | Passages kept after reranking |
 | `RAGBASE_LLM_FILTER_ENABLED` | `false` | Ask the LLM to drop irrelevant passages (slower) |
+| `RAGBASE_QUERY_REWRITE_ENABLED` | `true` | Rewrite follow-ups into standalone queries (one extra LLM call per follow-up) |
 | `RAGBASE_HISTORY_MESSAGES` | `6` | Previous messages sent with each question |
 | `RAGBASE_CONVERSATION_MESSAGES_LIMIT` | `0` | Max messages per conversation (0 = no limit) |
-| `RAGBASE_DATA_DIR` | `.ragbase` | Where uploads and downloaded models are stored |
+| `RAGBASE_PERSIST_INDEX` | `true` | Keep the vector index on disk across restarts |
+| `RAGBASE_DATA_DIR` | `.ragbase` | Where uploads, the index and downloaded models are stored |
 
 ## Development
 
