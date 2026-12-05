@@ -3,10 +3,10 @@ from pathlib import Path
 import pytest
 from langchain_core.documents import Document
 
-from ragbase.ingestor import Ingestor, clean_text, load_pdf, split_documents
+from ragbase.ingestor import DocumentError, Ingestor, clean_text, load_pdf, split_documents
 from ragbase.retriever import Retriever, _is_yes
 from ragbase.vector_store import VectorStore
-from tests.conftest import make_pdf
+from tests.helpers import make_pdf
 
 
 def test_clean_text_collapses_whitespace():
@@ -30,8 +30,10 @@ def test_split_documents_respects_chunk_size():
 
 
 def test_ingest_and_search(sample_pdf: Path, embedder):
-    store = Ingestor(embedder, chunk_size=200, chunk_overlap=0).ingest([(sample_pdf, "a.pdf")])
-    assert store.count() >= 2
+    result = Ingestor(embedder, chunk_size=200, chunk_overlap=0).ingest([(sample_pdf, "a.pdf")])
+    store = result.store
+    assert store.count() == result.chunk_count >= 2
+    assert result.files_without_text == []
     top = store.search("where do emperor penguins breed", k=1)[0]
     assert top.metadata["page"] == 1
     assert "score" in top.metadata
@@ -74,3 +76,26 @@ def test_retriever_pipeline_order(embedder):
 )
 def test_is_yes(verdict, expected):
     assert _is_yes(verdict) is expected
+
+
+# --- Regression tests for unusable documents ----------------------------------
+
+
+@pytest.mark.parametrize("data", [b"", b"%PDF-1.7 truncated garbage"])
+def test_damaged_pdf_raises_friendly_error(tmp_path: Path, embedder, data):
+    path = tmp_path / "broken.pdf"
+    path.write_bytes(data)
+    with pytest.raises(DocumentError, match="Could not open 'Broken.pdf'"):
+        Ingestor(embedder).ingest([(path, "Broken.pdf")])
+
+
+def test_page_limit(sample_pdf: Path, embedder):
+    with pytest.raises(DocumentError, match="limit is 2"):
+        Ingestor(embedder, max_pages=2).ingest([(sample_pdf, "animals.pdf")])
+
+
+def test_scanned_pdf_is_reported_not_fatal(tmp_path: Path, sample_pdf: Path, embedder):
+    scanned = make_pdf(tmp_path / "scan.pdf", ["", ""])
+    result = Ingestor(embedder).ingest([(sample_pdf, "animals.pdf"), (scanned, "scan.pdf")])
+    assert result.files_without_text == ["scan.pdf"]
+    assert result.chunk_count > 0
