@@ -6,6 +6,8 @@ from langchain_core.messages import AIMessage
 
 from ragbase.chain import QAChain
 from ragbase.query_rewriter import LLMQueryRewriter, clean_query, format_conversation
+from tests.helpers import answer_reply
+from tests.helpers import fake_model as fake_model_tools
 
 HISTORY = [
     {"role": "user", "content": "What does the 2023 annual report say about revenue?"},
@@ -72,11 +74,16 @@ class StubRewriter:
 
 def test_chain_retrieves_with_rewrite_but_answers_original_question():
     retriever, rewriter = RecordingRetriever(), StubRewriter()
-    chain = QAChain(fake_llm("Answer."), retriever, history_messages=1, rewriter=rewriter)
-    answer = chain.stream("what about page 3?", HISTORY)
+    llm = fake_model_tools(answer_reply("Revenue grew 12% [1].", citations=[]))
+    chain = QAChain(llm, retriever, history_messages=1, rewriter=rewriter)
+    result = chain.ask("what about page 3?", HISTORY)
     assert retriever.queries == ["standalone query"]
-    assert answer.search_query == "standalone query"
+    assert result.search_query == "standalone query"
     assert rewriter.history == HISTORY[-1:]  # same history window as the answer prompt
-    inputs = chain._inputs("what about page 3?", HISTORY, answer.sources)
-    assert inputs["question"] == "what about page 3?"
-    assert "".join(answer.tokens) == "Answer."
+    assert llm.prompts[0][-1].content == "what about page 3?"
+
+
+def test_without_rewriter_the_question_is_the_search_query():
+    retriever = RecordingRetriever()
+    QAChain(fake_model_tools(answer_reply()), retriever).ask("What grew?")
+    assert retriever.queries == ["What grew?"]

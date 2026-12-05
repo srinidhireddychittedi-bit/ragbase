@@ -10,6 +10,9 @@ import math
 import re
 from pathlib import Path
 
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage
+
 from ragbase.uploader import StoredFile
 
 
@@ -56,3 +59,52 @@ def stored(path: Path, name: str | None = None) -> StoredFile:
     """A StoredFile for a PDF on disk, as the uploader would produce it."""
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     return StoredFile(name=name or path.name, path=path, sha256=digest)
+
+
+class FakeToolModel(GenericFakeChatModel):
+    """A fake chat model that "supports" tool calling, for structured output and agents.
+
+    Replies are scripted: pass AIMessages, e.g. built with ``tool_reply`` or ``answer_reply``.
+    It also records every prompt it receives, so tests can inspect what the LLM saw.
+    """
+
+    prompts: list = []
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _generate(self, messages, *args, **kwargs):
+        self.prompts.append(list(messages))
+        return super()._generate(messages, *args, **kwargs)
+
+
+def fake_model(*replies) -> FakeToolModel:
+    model = FakeToolModel(messages=iter(replies))
+    model.prompts = []
+    return model
+
+
+def tool_reply(name: str, args: dict, call_id: str = "call-1") -> AIMessage:
+    return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": call_id}])
+
+
+def answer_reply(
+    answer: str = "Penguins live in Antarctica [1].",
+    citations: list[dict] | None = None,
+    confidence: str = "high",
+    answerable: bool = True,
+) -> AIMessage:
+    """An AIMessage that structured output parses into a ragbase.schemas.Answer."""
+    if citations is None:
+        citations = [
+            {"source_id": 1, "file": "a.pdf", "page": 2, "quote": "Penguins live in Antarctica."}
+        ]
+    return tool_reply(
+        "Answer",
+        {
+            "answer": answer,
+            "citations": citations,
+            "confidence": confidence,
+            "answerable": answerable,
+        },
+    )

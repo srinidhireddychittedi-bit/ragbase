@@ -9,12 +9,12 @@ from pathlib import Path
 import streamlit as st
 from pydantic import ValidationError
 
-from ragbase.chain import QAChain, format_source, invalid_citations
 from ragbase.config import Settings, get_settings
 from ragbase.errors import friendly_error
-from ragbase.ingestor import DocumentError, IngestResult
+from ragbase.ingestor import DocumentError
 from ragbase.model import describe_llm
-from ragbase.pipeline import build_chain, create_store
+from ragbase.pipeline import RagPipeline, build_pipeline, create_store
+from ragbase.presentation import result_to_message
 from ragbase.uploader import StoredFile, store_uploads
 from ragbase.vector_store import VectorStore
 
@@ -43,30 +43,53 @@ def get_store(_settings: Settings) -> VectorStore:
 
 
 @st.cache_resource(show_spinner=False, max_entries=8)
-def load_chain(
+def load_pipeline(
     files: tuple[tuple[str, str, str], ...], _settings: Settings, _store: VectorStore
-) -> tuple[QAChain, IngestResult]:
-    """Build (and cache) a chain for a set of stored files.
+) -> RagPipeline:
+    """Build (and cache) the QA chain for a set of stored files.
 
     ``files`` holds ``(sha256, path, display_name)`` triples, so the cache key is
     the content of the documents. Arguments starting with an underscore are not
     hashed by Streamlit. Files already in the persistent index aren't re-embedded.
     """
     stored = [StoredFile(name=name, path=Path(path), sha256=sha) for sha, path, name in files]
-    return build_chain(stored, _settings, _store)
+    return build_pipeline(stored, _settings, _store)
 
 
 def reset_conversation() -> None:
     st.session_state.messages = [{"role": "assistant", "content": GREETING}]
 
 
-def render_sources(sources: list[dict]) -> None:
-    if not sources:
-        return
-    with st.expander(f"Sources ({len(sources)})"):
-        for i, source in enumerate(sources, 1):
-            st.markdown(f"**[{i}] {source['label']}**")
-            st.caption(source["content"])
+CONFIDENCE_BADGES = {"high": "🟢 high", "medium": "🟡 medium", "low": "🔴 low"}
+
+
+def render_message(message: dict) -> None:
+    """Draw one chat message; assistant messages carry the structured answer fields."""
+    if message.get("answerable") is False:
+        st.info(message["content"], icon="🔍")
+    else:
+        st.markdown(message["content"])
+    if "confidence" in message and message.get("answerable"):
+        st.caption(f"Confidence: {CONFIDENCE_BADGES[message['confidence']]}")
+    for warning in message.get("warnings", []):
+        st.caption(f"⚠️ {warning}")
+    sources = message.get("sources", [])
+    if sources:
+        cited = sum(s["cited"] for s in sources)
+        with st.expander(f"Sources ({cited} cited of {len(sources)} retrieved)"):
+            for source in sources:
+                marker = "✅ " if source["cited"] else ""
+                st.markdown(f"**{marker}[{source['id']}] {source['label']}**")
+                if source["quote"]:
+                    st.markdown(f"> {source['quote']}")
+                st.caption(source["content"])
+    tool_calls = message.get("tool_calls", [])
+    if tool_calls:
+        with st.expander(f"Tool calls ({len(tool_calls)})"):
+            for i, call in enumerate(tool_calls, 1):
+                args = ", ".join(f"{k}={v!r}" for k, v in call["args"].items())
+                st.markdown(f"**{i}. `{call['name']}({args})`** · {call['duration_ms']:.0f} ms")
+                st.caption(call["result_preview"])
 
 
 def sidebar(settings: Settings) -> list:
@@ -126,7 +149,7 @@ def main() -> None:
 
     try:
         with st.spinner(f"Analyzing {len(stored)} document(s)..."):
-            chain, ingest = load_chain(key, settings, get_store(settings))
+            pipeline = load_pipeline(key, settings, get_store(settings))
     except DocumentError as error:
         st.error(str(error))
         st.stop()
@@ -137,6 +160,7 @@ def main() -> None:
             "failed to download; check your internet connection and try again."
         )
         st.stop()
+    ingest = pipeline.ingest
     if ingest.reused_files:
         st.caption(
             f"Reused the existing index for {len(ingest.reused_files)} file(s); "
@@ -148,8 +172,7 @@ def main() -> None:
 
     for message in st.session_state.messages:
         with st.chat_message(message["role"], avatar=AVATARS[message["role"]]):
-            st.markdown(message["content"])
-            render_sources(message.get("sources", []))
+            render_message(message)
 
     limit = settings.conversation_messages_limit
     if limit > 0 and len(st.session_state.messages) >= limit:
@@ -168,27 +191,20 @@ def main() -> None:
     with st.chat_message("assistant", avatar=AVATARS["assistant"]):
         try:
             with st.status(random.choice(LOADING_MESSAGES), state="running") as status:
-                answer = chain.stream(question, history=history)
-                label = f"Found {len(answer.sources)} relevant passage(s)"
-                if answer.search_query != question:
-                    label += f" for “{answer.search_query}”"
+                result = pipeline.qa.ask(question, history=history)
+                label = f"Found {len(result.sources)} relevant passage(s)"
+                if result.search_query != question:
+                    label += f" for “{result.search_query}”"
                 status.update(label=label, state="complete")
-            text = st.write_stream(answer.tokens)
         except Exception as error:
             logger.exception("Failed to answer question")
             st.error(friendly_error(error, settings))
             st.session_state.messages.pop()  # let the user ask again
             st.stop()
-        sources = [
-            {"label": format_source(doc), "content": doc.page_content} for doc in answer.sources
-        ]
-        bad = invalid_citations(text, len(sources))
-        if bad:
-            cited = ", ".join(f"[{n}]" for n in bad)
-            st.caption(f"⚠️ The answer cites {cited}, which is not among the sources below.")
-        render_sources(sources)
+        message = result_to_message(result)
+        render_message(message)
 
-    st.session_state.messages.append({"role": "assistant", "content": text, "sources": sources})
+    st.session_state.messages.append(message)
 
 
 main()

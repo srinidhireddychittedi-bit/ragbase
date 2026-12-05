@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 
 from ragbase.bm25 import BM25Index
 from ragbase.chain import QAChain
@@ -45,10 +46,18 @@ def create_searcher(store: VectorStore, file_hashes: list[str], settings: Settin
     return HybridSearcher([vector, keyword], rrf_k=settings.rrf_k)
 
 
-def build_chain(
+@dataclass
+class RagPipeline:
+    """Everything needed to answer questions about one set of loaded files."""
+
+    qa: QAChain
+    ingest: IngestResult
+
+
+def build_pipeline(
     files: Iterable[StoredFile], settings: Settings, store: VectorStore
-) -> tuple[QAChain, IngestResult]:
-    """Index any new files and return a QA chain scoped to exactly these files."""
+) -> RagPipeline:
+    """Index any new files and build the QA chain, scoped to exactly these files."""
     ingestor = Ingestor(
         store, settings.chunk_size, settings.chunk_overlap, max_pages=settings.max_pages
     )
@@ -66,5 +75,5 @@ def build_chain(
         llm_filter=LLMRelevanceFilter(llm) if settings.llm_filter_enabled else None,
     )
     rewriter = LLMQueryRewriter(llm) if settings.query_rewrite_enabled else None
-    chain = QAChain(llm, retriever, history_messages=settings.history_messages, rewriter=rewriter)
-    return chain, result
+    qa = QAChain(llm, retriever, history_messages=settings.history_messages, rewriter=rewriter)
+    return RagPipeline(qa=qa, ingest=result)
