@@ -56,8 +56,9 @@ MALFORMED = "Sorry, I couldn't produce a reliable answer. Please try rephrasing 
 # conversation can't overflow the model's context window.
 MAX_HISTORY_MESSAGE_CHARS = 2000
 _CITATION = re.compile(r"\[(\d+)\]")
-# Some models (e.g. gpt-oss) write citations as 【2】 instead of [2].
-_ALT_CITATION = re.compile(r"【\s*(\d+)\s*】")
+# Some models (e.g. gpt-oss) write citations as 【2】 or 【2†L1-L4】 (with a line range)
+# instead of [2].
+_ALT_CITATION = re.compile(r"【\s*(\d+)\s*(?:†[^】]*)?】")
 _SPACES = re.compile(r"\s+")
 
 
