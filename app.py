@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import random
-from pathlib import Path
 
 import streamlit as st
 from pydantic import ValidationError
@@ -13,10 +12,7 @@ from ragbase.config import Settings, get_settings
 from ragbase.errors import friendly_error
 from ragbase.ingestor import DocumentError
 from ragbase.model import describe_llm
-from ragbase.pipeline import RagPipeline, build_pipeline, create_store
-from ragbase.presentation import result_to_message
-from ragbase.uploader import StoredFile, store_uploads
-from ragbase.vector_store import VectorStore
+from ragbase.service import RagService
 
 LOADING_MESSAGES = [
     "Calculating your answer through multiverse...",
@@ -37,33 +33,30 @@ logger = logging.getLogger("ragbase.app")
 
 
 @st.cache_resource(show_spinner=False)
-def get_store(_settings: Settings) -> VectorStore:
-    """One vector store per process: a Qdrant path can only be opened once."""
-    return create_store(_settings)
+def get_service(_settings: Settings) -> RagService:
+    """One service per process: it owns the vector store, database and pipelines.
 
-
-@st.cache_resource(show_spinner=False, max_entries=8)
-def load_pipeline(
-    files: tuple[tuple[str, str, str], ...], _settings: Settings, _store: VectorStore
-) -> RagPipeline:
-    """Build (and cache) the QA chain and agent for a set of stored files.
-
-    ``files`` holds ``(sha256, path, display_name)`` triples, so the cache key is
-    the content of the documents. Arguments starting with an underscore are not
-    hashed by Streamlit. Files already in the persistent index aren't re-embedded.
+    The leading underscore tells Streamlit not to hash the argument.
     """
-    stored = [StoredFile(name=name, path=Path(path), sha256=sha) for sha, path, name in files]
-    return build_pipeline(stored, _settings, _store)
+    return RagService(_settings)
 
 
 def reset_conversation() -> None:
     st.session_state.messages = [{"role": "assistant", "content": GREETING}]
+    st.session_state.conversation_id = None  # the next question starts a new one
+
+
+def save_feedback(service: RagService, message_id: int) -> None:
+    # st.feedback("thumbs") stores 1 for thumbs up and 0 for thumbs down.
+    choice = st.session_state.get(f"feedback_{message_id}")
+    if choice is not None:
+        service.feedback(message_id, rating=1 if choice == 1 else -1)
 
 
 CONFIDENCE_BADGES = {"high": "🟢 high", "medium": "🟡 medium", "low": "🔴 low"}
 
 
-def render_message(message: dict) -> None:
+def render_message(message: dict, service: RagService | None = None) -> None:
     """Draw one chat message; assistant messages carry the structured answer fields."""
     if message.get("answerable") is False:
         st.info(message["content"], icon="🔍")
@@ -90,6 +83,13 @@ def render_message(message: dict) -> None:
                 args = ", ".join(f"{k}={v!r}" for k, v in call["args"].items())
                 st.markdown(f"**{i}. `{call['name']}({args})`** · {call['duration_ms']:.0f} ms")
                 st.caption(call["result_preview"])
+    if service is not None and "message_id" in message:
+        st.feedback(
+            "thumbs",
+            key=f"feedback_{message['message_id']}",
+            on_change=save_feedback,
+            args=(service, message["message_id"]),
+        )
 
 
 def sidebar(settings: Settings) -> list:
@@ -139,15 +139,14 @@ def main() -> None:
         st.info("Upload one or more PDF files in the sidebar to get started.")
         st.stop()
 
-    stored, problems = store_uploads(
-        ((f.name, f.getvalue()) for f in uploaded), settings.uploads_dir, settings.max_upload_bytes
-    )
+    service = get_service(settings)
+    stored, problems = service.save_uploads((f.name, f.getvalue()) for f in uploaded)
     for problem in problems:
         st.warning(problem)
     if not stored:
         st.stop()
 
-    key = tuple(sorted((s.sha256, str(s.path), s.name) for s in stored))
+    key = tuple(sorted(s.sha256 for s in stored))
     # A new set of documents starts a new conversation: old answers and their
     # citations refer to documents that are no longer loaded.
     if st.session_state.get("documents_key") != key:
@@ -156,7 +155,7 @@ def main() -> None:
 
     try:
         with st.spinner(f"Analyzing {len(stored)} document(s)..."):
-            pipeline = load_pipeline(key, settings, get_store(settings))
+            pipeline = service.load(stored)
     except DocumentError as error:
         st.error(str(error))
         st.stop()
@@ -164,7 +163,7 @@ def main() -> None:
         logger.exception("Failed to index documents")
         st.error(
             "Could not index the documents. The embedding or reranking model may have "
-            "failed to download; check your internet connection and try again."
+            "failed to download, or the index/database is not reachable. Check the logs."
         )
         st.stop()
     ingest = pipeline.ingest
@@ -179,7 +178,7 @@ def main() -> None:
 
     for message in st.session_state.messages:
         with st.chat_message(message["role"], avatar=AVATARS[message["role"]]):
-            render_message(message)
+            render_message(message, service)
 
     limit = settings.conversation_messages_limit
     if limit > 0 and len(st.session_state.messages) >= limit:
@@ -190,7 +189,6 @@ def main() -> None:
     if not question:
         return
 
-    history = list(st.session_state.messages[1:])  # without the greeting
     st.session_state.messages.append({"role": "user", "content": question})
     with st.chat_message("user", avatar=AVATARS["user"]):
         st.markdown(question)
@@ -199,22 +197,29 @@ def main() -> None:
         agent_mode = st.session_state.get("agent_mode", False)
         try:
             with st.status(random.choice(LOADING_MESSAGES), state="running") as status:
+                # The service loads the conversation history from the database,
+                # and saves the question, the answer and a query log entry.
+                outcome = service.ask(
+                    question,
+                    stored,
+                    conversation_id=st.session_state.conversation_id,
+                    agent=agent_mode,
+                )
+                message = outcome.message
                 if agent_mode:
-                    result = pipeline.agent.ask(question, history=history)
-                    label = f"Made {len(result.tool_calls)} tool call(s)"
+                    label = f"Made {len(message['tool_calls'])} tool call(s)"
                 else:
-                    result = pipeline.qa.ask(question, history=history)
-                    label = f"Found {len(result.sources)} relevant passage(s)"
-                    if result.search_query != question:
-                        label += f" for “{result.search_query}”"
+                    label = f"Found {len(message['sources'])} relevant passage(s)"
+                    if message["search_query"] != question:
+                        label += f" for “{message['search_query']}”"
                 status.update(label=label, state="complete")
         except Exception as error:
             logger.exception("Failed to answer question")
             st.error(friendly_error(error, settings))
             st.session_state.messages.pop()  # let the user ask again
             st.stop()
-        message = result_to_message(result)
-        render_message(message)
+        st.session_state.conversation_id = outcome.conversation_id
+        render_message(message, service)
 
     st.session_state.messages.append(message)
 
