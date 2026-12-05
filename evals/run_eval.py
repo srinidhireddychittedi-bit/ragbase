@@ -1,0 +1,514 @@
+"""Evaluate RagBase on the bundled corpus and question set.
+
+    python -m evals.run_eval                    # retrieval metrics for every search mode
+    python -m evals.run_eval --generation       # + answers from the configured LLM, judged
+    python -m evals.run_eval --fail-under 0.9   # exit 1 if the gate metric is below 0.9 (CI)
+
+Retrieval needs only the local embedding and reranking models (downloaded once into
+the data dir). Generation uses the LLM configured as for the app (Ollama, or Groq when
+GROQ_API_KEY is set) both to answer and, as a judge, to grade correctness and
+faithfulness. Results are written to evals/results/ as JSON and Markdown.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import platform
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from langchain_core.documents import Document
+from langchain_core.language_models import BaseChatModel
+from langchain_core.prompts import ChatPromptTemplate
+from pydantic import BaseModel, Field
+
+from evals.corpus import build_corpus
+from evals.metrics import (
+    evidence_hits,
+    hit_at_k,
+    mean,
+    ndcg_at_k,
+    percentile,
+    recall_at_k,
+    reciprocal_rank,
+)
+from ragbase.bm25 import BM25Index
+from ragbase.chain import QAChain, QAResult, format_context
+from ragbase.config import Settings
+from ragbase.embeddings import Embedder, FastEmbedder
+from ragbase.ingestor import Ingestor
+from ragbase.retriever import FlashRankReranker, HybridSearcher, Reranker, VectorSearcher
+from ragbase.uploader import StoredFile
+from ragbase.vector_store import VectorStore, collection_name
+
+EVALS_DIR = Path(__file__).resolve().parent
+DATASET = EVALS_DIR / "dataset.jsonl"
+RESULTS_DIR = EVALS_DIR / "results"
+LLM_CONTEXT_K = 4  # the default pipeline sends the top 4 reranked passages to the LLM
+
+
+@dataclass
+class Question:
+    id: str
+    type: str
+    question: str
+    answerable: bool
+    reference_answer: str | None
+    evidence: list[str]
+
+
+def load_dataset(path: Path = DATASET) -> list[Question]:
+    with path.open(encoding="utf-8") as f:
+        return [Question(**json.loads(line)) for line in f if line.strip()]
+
+
+# --- index -----------------------------------------------------------------------------
+
+
+@dataclass
+class Corpus:
+    store: VectorStore
+    files: list[StoredFile]
+    hashes: list[str]
+    chunks: list[Document]
+
+
+def build_index(settings: Settings, corpus_dir: Path, embedder: Embedder) -> Corpus:
+    """Generate the corpus PDFs and index them into an in-memory vector store."""
+    files = []
+    for path in build_corpus(corpus_dir):
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        files.append(StoredFile(name=path.name, path=path, sha256=digest))
+    store = VectorStore(
+        embedder,
+        collection=collection_name(
+            settings.embedding_model, settings.chunk_size, settings.chunk_overlap
+        ),
+    )
+    result = Ingestor(store, settings.chunk_size, settings.chunk_overlap).ingest(files)
+    return Corpus(store, files, result.file_hashes, store.documents(result.file_hashes))
+
+
+# --- retrieval -------------------------------------------------------------------------
+
+Search = Callable[[str], list[Document]]
+
+
+def search_modes(
+    corpus: Corpus, settings: Settings, reranker: Reranker | None
+) -> dict[str, Search]:
+    """Every retrieval configuration to compare, each returning ``retriever_k`` passages."""
+    depth = settings.retriever_k
+    vector = VectorSearcher(corpus.store, corpus.hashes)
+    keyword = BM25Index(corpus.chunks)
+    hybrid = HybridSearcher([vector, keyword], rrf_k=settings.rrf_k)
+    modes: dict[str, Search] = {
+        "bm25": lambda q: keyword.search(q, depth),
+        "vector": lambda q: vector.search(q, depth),
+        "hybrid": lambda q: hybrid.search(q, depth),
+    }
+    if reranker is not None:
+        modes["vector+rerank"] = lambda q: reranker.rerank(q, vector.search(q, depth), depth)
+        modes["hybrid+rerank"] = lambda q: reranker.rerank(q, hybrid.search(q, depth), depth)
+    return modes
+
+
+def evaluate_retrieval(
+    questions: Sequence[Question],
+    modes: dict[str, Search],
+    chunks: Sequence[Document],
+    depth: int = 8,
+) -> dict[str, Any]:
+    """hit@k, recall@k, MRR and NDCG for each mode, over the answerable questions."""
+    k = LLM_CONTEXT_K
+    answerable = [q for q in questions if q.answerable]
+    summary: dict[str, Any] = {}
+    per_question: dict[str, list[dict]] = {}
+    # Relevant passages in the whole corpus per question (the ideal ranking for NDCG).
+    corpus_texts = [c.page_content for c in chunks]
+    n_relevant = {
+        q.id: sum(1 for hit in evidence_hits(corpus_texts, q.evidence) if hit) for q in answerable
+    }
+    for name, search in modes.items():
+        rows = []
+        for q in answerable:
+            start = time.perf_counter()
+            passages = search(q.question)
+            latency_ms = (time.perf_counter() - start) * 1000
+            hits = evidence_hits([p.page_content for p in passages], q.evidence)
+            rows.append(
+                {
+                    "id": q.id,
+                    "type": q.type,
+                    "hit@1": hit_at_k(hits, 1),
+                    f"hit@{k}": hit_at_k(hits, k),
+                    f"recall@{k}": recall_at_k(hits, k, len(q.evidence)),
+                    f"recall@{depth}": recall_at_k(hits, depth, len(q.evidence)),
+                    "mrr": reciprocal_rank(hits),
+                    f"ndcg@{k}": ndcg_at_k(hits, k, n_relevant[q.id]),
+                    "first_relevant_rank": next((i for i, h in enumerate(hits, 1) if h), None),
+                    "latency_ms": round(latency_ms, 2),
+                }
+            )
+        metric_names = [
+            m for m in rows[0] if m not in ("id", "type", "first_relevant_rank", "latency_ms")
+        ]
+        summary[name] = {m: round(mean([r[m] for r in rows]) or 0.0, 4) for m in metric_names}
+        latencies = [r["latency_ms"] for r in rows]
+        summary[name]["latency_p50_ms"] = round(percentile(latencies, 50) or 0.0, 2)
+        summary[name]["latency_p95_ms"] = round(percentile(latencies, 95) or 0.0, 2)
+        per_question[name] = rows
+    return {"summary": summary, "questions": per_question}
+
+
+# --- generation ------------------------------------------------------------------------
+
+
+class Verdict(BaseModel):
+    reason: str = Field(description="One sentence explaining the verdict.")
+    passed: bool
+
+
+_CORRECTNESS = ChatPromptTemplate.from_messages(
+    [
+        (
+            "system",
+            "You grade answers to questions about a set of documents. Compare the candidate "
+            "answer with the reference answer. passed=true if the candidate states the key "
+            "facts of the reference (wording may differ; extra correct detail is fine). "
+            "passed=false if it contradicts the reference, misses a key fact, or declines "
+            "to answer.",
+        ),
+        (
+            "human",
+            "Question: {question}\nReference answer: {reference}\nCandidate answer: {answer}",
+        ),
+    ]
+)
+
+_FAITHFULNESS = ChatPromptTemplate.from_messages(
+    [
+        (
+            "system",
+            "You check answers for hallucinations. passed=true only if every factual claim "
+            "in the answer is supported by the passages. Ignore citation markers like [1]. "
+            "Do not use outside knowledge.",
+        ),
+        ("human", "Passages:\n{context}\n\nAnswer: {answer}"),
+    ]
+)
+
+
+class Judge:
+    """LLM-as-judge for correctness and faithfulness (returns None if the judge fails)."""
+
+    def __init__(self, llm: BaseChatModel) -> None:
+        self._grader = llm.with_structured_output(Verdict)
+
+    def _ask(self, prompt: ChatPromptTemplate, **values: str) -> bool | None:
+        try:
+            verdict = self._grader.invoke(prompt.format_messages(**values))
+        except Exception as error:  # a broken judge call shouldn't stop the whole run
+            print(f"  judge failed: {error}", file=sys.stderr)
+            return None
+        return verdict.passed if isinstance(verdict, Verdict) else None
+
+    def correct(self, question: str, reference: str, answer: str) -> bool | None:
+        return self._ask(_CORRECTNESS, question=question, reference=reference, answer=answer)
+
+    def faithful(self, answer: str, sources: Sequence[Document]) -> bool | None:
+        return self._ask(_FAITHFULNESS, context=format_context(sources), answer=answer)
+
+
+def _tokens(usage: dict[str, Any]) -> tuple[int, int]:
+    return (
+        sum(u.get("input_tokens", 0) for u in usage.values()),
+        sum(u.get("output_tokens", 0) for u in usage.values()),
+    )
+
+
+def _cites_evidence(result: QAResult, evidence: Sequence[str]) -> bool:
+    cited = [result.sources[c.source_id - 1].page_content for c in result.answer.citations]
+    return any(any(hits) for hits in evidence_hits(cited, evidence))
+
+
+def evaluate_generation(questions: Sequence[Question], qa: QAChain, judge: Judge) -> dict[str, Any]:
+    from langchain_core.callbacks import get_usage_metadata_callback
+
+    rows = []
+    for q in questions:
+        start = time.perf_counter()
+        with get_usage_metadata_callback() as usage:
+            result = qa.ask(q.question)
+        latency_ms = (time.perf_counter() - start) * 1000
+        input_tokens, output_tokens = _tokens(usage.usage_metadata)
+        answer = result.answer
+        answered = answer.answerable
+        row: dict[str, Any] = {
+            "id": q.id,
+            "type": q.type,
+            "expected_answerable": q.answerable,
+            "answered": answered,
+            "answer": answer.answer,
+            "citations": len(answer.citations),
+            "citations_valid": (
+                bool(answer.citations)
+                and not result.dropped_citations
+                and not result.unverified_quotes
+            )
+            if answered
+            else None,
+            "cites_evidence": _cites_evidence(result, q.evidence)
+            if answered and q.answerable
+            else None,
+            "correct": None,
+            "faithful": None,
+            "fallback": result.fallback,
+            "latency_ms": round(latency_ms, 1),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+        }
+        if q.answerable:
+            # A refusal of an answerable question counts as incorrect.
+            row["correct"] = (
+                judge.correct(q.question, q.reference_answer or "", answer.answer)
+                if answered
+                else False
+            )
+        if answered:
+            row["faithful"] = judge.faithful(answer.answer, result.sources)
+        print(f"  {q.id} answered={answered} correct={row['correct']} faithful={row['faithful']}")
+        rows.append(row)
+
+    answerable = [r for r in rows if r["expected_answerable"]]
+    unanswerable = [r for r in rows if not r["expected_answerable"]]
+    latencies = [r["latency_ms"] for r in rows]
+    summary = {
+        "answer_correctness": mean([r["correct"] for r in answerable]),
+        "faithfulness": mean([r["faithful"] for r in rows if r["answered"]]),
+        "citation_validity": mean([r["citations_valid"] for r in rows if r["answered"]]),
+        "cites_evidence": mean([r["cites_evidence"] for r in answerable if r["answered"]]),
+        "correct_refusal_rate": mean([not r["answered"] for r in unanswerable]),
+        "false_refusal_rate": mean([not r["answered"] for r in answerable]),
+        "fallback_rate": mean([r["fallback"] for r in rows]),
+        "latency_p50_ms": percentile(latencies, 50),
+        "latency_p95_ms": percentile(latencies, 95),
+        "avg_input_tokens": mean([r["input_tokens"] for r in rows]),
+        "avg_output_tokens": mean([r["output_tokens"] for r in rows]),
+    }
+    summary = {k: round(v, 4) if isinstance(v, float) else v for k, v in summary.items()}
+    return {"summary": summary, "questions": rows}
+
+
+# --- reporting -------------------------------------------------------------------------
+
+
+def _git_commit() -> str | None:
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            cwd=EVALS_DIR,
+            check=True,
+        )
+        return out.stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def run_metadata(settings: Settings, questions: Sequence[Question], corpus: Corpus) -> dict:
+    return {
+        "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        "commit": _git_commit(),
+        "python": platform.python_version(),
+        "questions": len(questions),
+        "answerable": sum(q.answerable for q in questions),
+        "documents": len(corpus.files),
+        "chunks": len(corpus.chunks),
+        "embedding_model": settings.embedding_model,
+        "reranker_model": settings.reranker_model if settings.rerank_enabled else None,
+        "chunk_size": settings.chunk_size,
+        "chunk_overlap": settings.chunk_overlap,
+        "retriever_k": settings.retriever_k,
+        "llm_context_k": LLM_CONTEXT_K,
+    }
+
+
+def _fmt(value: Any, percent: bool = False) -> str:
+    if value is None:
+        return "n/a"
+    if isinstance(value, float):
+        return f"{value:.1%}" if percent else f"{value:,.1f}" if value >= 10 else f"{value:.3f}"
+    return str(value)
+
+
+def retrieval_markdown(meta: dict, retrieval: dict) -> str:
+    summary = retrieval["summary"]
+    metrics = list(next(iter(summary.values())))
+    lines = [
+        "# Retrieval evaluation",
+        "",
+        f"{meta['answerable']} answerable questions over {meta['documents']} documents "
+        f"({meta['chunks']} chunks of {meta['chunk_size']} characters). Embeddings: "
+        f"`{meta['embedding_model']}`, reranker: `{meta['reranker_model']}`. Each mode "
+        f"returns {meta['retriever_k']} passages; the app sends the top "
+        f"{meta['llm_context_k']} to the LLM. Run on {meta['date']}, commit `{meta['commit']}`.",
+        "",
+        "| Mode | " + " | ".join(metrics) + " |",
+        "| --- |" + " ---: |" * len(metrics),
+    ]
+    for mode, values in summary.items():
+        cells = [_fmt(values[m]) if "latency" in m else f"{values[m]:.3f}" for m in metrics]
+        lines.append(f"| {mode} | " + " | ".join(cells) + " |")
+    lines += ["", "## By question type (hybrid+rerank if available, else hybrid)", ""]
+    mode = "hybrid+rerank" if "hybrid+rerank" in summary else "hybrid"
+    rows = retrieval["questions"][mode]
+    k = meta["llm_context_k"]
+    lines += [
+        f"| Type | Questions | hit@{k} | recall@{k} | MRR |",
+        "| --- | ---: | ---: | ---: | ---: |",
+    ]
+    for qtype in dict.fromkeys(r["type"] for r in rows):
+        group = [r for r in rows if r["type"] == qtype]
+        lines.append(
+            f"| {qtype} | {len(group)} | {mean([r[f'hit@{k}'] for r in group]):.3f} | "
+            f"{mean([r[f'recall@{k}'] for r in group]):.3f} | "
+            f"{mean([r['mrr'] for r in group]):.3f} |"
+        )
+    misses = [r["id"] for r in rows if not r[f"hit@{k}"]]
+    lines += [
+        "",
+        f"Questions with no relevant passage in the top {k} ({mode}): "
+        + (", ".join(misses) if misses else "none")
+        + ".",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def generation_markdown(meta: dict, generation: dict, model: str) -> str:
+    s = generation["summary"]
+    rows = [
+        (
+            "Answer correctness (LLM judge, answerable questions)",
+            _fmt(s["answer_correctness"], True),
+        ),
+        ("Faithfulness (LLM judge, answered questions)", _fmt(s["faithfulness"], True)),
+        (
+            "Citation validity (cites a retrieved passage, quote found verbatim)",
+            _fmt(s["citation_validity"], True),
+        ),
+        ("Cites a passage containing the evidence", _fmt(s["cites_evidence"], True)),
+        ("Correct refusals (unanswerable questions)", _fmt(s["correct_refusal_rate"], True)),
+        ("False refusals (answerable questions)", _fmt(s["false_refusal_rate"], True)),
+        ("Malformed replies (fallback answer used)", _fmt(s["fallback_rate"], True)),
+        (
+            "Latency p50 / p95 (ms, end to end)",
+            f"{_fmt(s['latency_p50_ms'])} / {_fmt(s['latency_p95_ms'])}",
+        ),
+        (
+            "Tokens per question (input / output)",
+            f"{_fmt(s['avg_input_tokens'])} / {_fmt(s['avg_output_tokens'])}",
+        ),
+    ]
+    lines = [
+        "# Answer evaluation",
+        "",
+        f"Model: `{model}` (also the judge). {meta['questions']} questions "
+        f"({meta['questions'] - meta['answerable']} unanswerable). Run on {meta['date']}, "
+        f"commit `{meta['commit']}`.",
+        "",
+        "| Metric | Value |",
+        "| --- | ---: |",
+        *[f"| {name} | {value} |" for name, value in rows],
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def write(name: str, data: dict, markdown: str, directory: Path) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{name}.json").write_text(json.dumps(data, indent=2) + "\n")
+    (directory / f"{name}.md").write_text(markdown)
+    print(f"wrote {directory / name}.json and .md")
+
+
+# --- CLI -------------------------------------------------------------------------------
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument(
+        "--generation", action="store_true", help="also evaluate answers (needs an LLM)"
+    )
+    parser.add_argument("--no-rerank", action="store_true", help="skip the reranked modes")
+    parser.add_argument("--output-dir", type=Path, default=RESULTS_DIR)
+    parser.add_argument("--fail-under", type=float, help="minimum value of the gate metric")
+    parser.add_argument("--gate-mode", default="hybrid+rerank")
+    parser.add_argument("--gate-metric", default=f"recall@{LLM_CONTEXT_K}")
+    args = parser.parse_args(argv)
+
+    settings = Settings()  # .env and RAGBASE_* variables apply, as in the app
+    questions = load_dataset()
+    with tempfile.TemporaryDirectory() as tmp:
+        embedder = FastEmbedder(settings.embedding_model, cache_dir=settings.models_dir)
+        corpus = build_index(settings, Path(tmp), embedder)
+        reranker = (
+            None
+            if args.no_rerank
+            else FlashRankReranker(settings.reranker_model, cache_dir=settings.models_dir)
+        )
+        meta = run_metadata(settings, questions, corpus)
+        if reranker is None:
+            meta["reranker_model"] = None
+
+        print(f"Retrieval: {meta['answerable']} questions, {meta['chunks']} chunks")
+        retrieval = evaluate_retrieval(
+            questions,
+            search_modes(corpus, settings, reranker),
+            corpus.chunks,
+            depth=settings.retriever_k,
+        )
+        write(
+            "retrieval",
+            {"meta": meta, **retrieval},
+            retrieval_markdown(meta, retrieval),
+            args.output_dir,
+        )
+        print(retrieval_markdown(meta, retrieval))
+
+        if args.generation:
+            from ragbase.model import create_llm, describe_llm
+            from ragbase.pipeline import build_pipeline
+
+            llm = create_llm(settings)
+            pipeline = build_pipeline(corpus.files, settings, corpus.store, llm=llm)
+            print(f"Generation with {describe_llm(settings)}")
+            generation = evaluate_generation(questions, pipeline.qa, Judge(llm))
+            meta = {**meta, "llm": describe_llm(settings)}
+            markdown = generation_markdown(meta, generation, describe_llm(settings))
+            write("generation", {"meta": meta, **generation}, markdown, args.output_dir)
+            print(markdown)
+
+    if args.fail_under is not None:
+        value = retrieval["summary"].get(args.gate_mode, {}).get(args.gate_metric)
+        if value is None:
+            print(f"gate metric {args.gate_mode} {args.gate_metric} not found", file=sys.stderr)
+            return 2
+        if value < args.fail_under:
+            print(f"FAIL: {args.gate_mode} {args.gate_metric} = {value:.3f} < {args.fail_under}")
+            return 1
+        print(f"OK: {args.gate_mode} {args.gate_metric} = {value:.3f} >= {args.fail_under}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
