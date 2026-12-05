@@ -26,7 +26,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "reportlab>=4", "ruff>=0.6"]
+dev = ["mypy>=1.10", "pytest>=8", "reportlab>=4", "ruff>=0.6"]
 
 [build-system]
 requires = ["hatchling"]
@@ -45,3 +45,12 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+files = ["src"]
+check_untyped_defs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+no_implicit_optional = true
+# Several dependencies (fastembed, flashrank, pypdfium2) ship without type hints.
+ignore_missing_imports = true

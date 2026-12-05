@@ -22,7 +22,13 @@ from typing import Any
 
 from langchain_core.documents import Document
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolCall,
+    ToolMessage,
+)
 from langchain_core.tools import BaseTool, tool
 
 from ragbase.chain import QAChain, QAResult, SupportsRetrieve, format_source, to_messages
@@ -218,7 +224,7 @@ class DocumentAgent:
                 break
         return run
 
-    def _run_tool(self, tools: dict[str, BaseTool], call: dict, run: AgentRun) -> str:
+    def _run_tool(self, tools: dict[str, BaseTool], call: ToolCall, run: AgentRun) -> str:
         name, args = call["name"], call.get("args", {})
         start = time.perf_counter()
         if name not in tools:

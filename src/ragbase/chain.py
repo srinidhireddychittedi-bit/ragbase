@@ -13,7 +13,7 @@ import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from langchain_core.documents import Document
 from langchain_core.language_models import BaseChatModel
@@ -187,7 +187,8 @@ class AnswerGenerator:
         )
         result: dict[str, Any] = {}
         for attempt in range(1, self.max_attempts + 1):
-            result = self._structured.invoke(messages)
+            # include_raw=True always returns {"raw", "parsed", "parsing_error"}.
+            result = cast(dict[str, Any], self._structured.invoke(messages))
             if result.get("parsed") is not None:
                 return result["parsed"], attempt, False
             error = result.get("parsing_error")
