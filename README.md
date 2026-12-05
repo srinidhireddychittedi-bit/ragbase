@@ -206,7 +206,7 @@ Hybrid search puts the right passage first more often than either method alone, 
 reranking moves every question's evidence into the top 4. Vector + rerank scored about
 the same (MRR 0.878): with 30 questions, one question is worth 3.3 points, so the two are
 not meaningfully different here. Full results:
-[`evals/results/retrieval.md`](evals/results/retrieval.md). CI runs this benchmark and
+[`evals/results/fictional/retrieval.md`](evals/results/fictional/retrieval.md). CI runs this benchmark and
 fails if the default pipeline's recall@4 drops below 0.9.
 
 ### Answers
@@ -228,7 +228,7 @@ The judge is the same model that answers, so all 38 answers were also checked by
 Every verdict holds, with one nitpick: one answer added a "$" that the documents never
 state. Requests that hit Groq's free-tier rate limit are counted and left out of the
 latency numbers (none did in this run). Full results:
-[`evals/results/generation.md`](evals/results/generation.md).
+[`evals/results/real/generation.md`](evals/results/real/generation.md) (real dataset; the fictional answer run is pending a re-run).
 
 ```sh
 python -m evals.run_eval                                  # retrieval (local models only)
