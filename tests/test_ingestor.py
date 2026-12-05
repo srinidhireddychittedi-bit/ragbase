@@ -14,6 +14,13 @@ def test_clean_text_collapses_whitespace():
     assert clean_text("a \t b\r\n\n\n\nc\x00") == "a b\n\nc"
 
 
+def test_clean_text_joins_words_split_by_pdfium_soft_hyphens():
+    # PDFium marks a line-break hyphen with U+FFFE, sometimes followed by the line break.
+    assert clean_text("Retrieval Aug\ufffemented Gener\ufffe\r\nation") == (
+        "Retrieval Augmented Generation"
+    )
+
+
 def test_load_pdf_keeps_page_numbers_and_skips_empty_pages(sample_pdf: Path):
     pages = load_pdf(sample_pdf, source_name="Animals.pdf")
     assert [p.metadata["page"] for p in pages] == [1, 2]

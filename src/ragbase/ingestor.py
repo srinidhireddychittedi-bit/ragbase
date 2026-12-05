@@ -15,6 +15,9 @@ from ragbase.vector_store import VectorStore
 
 _WHITESPACE = re.compile(r"[ \t\f\v]+")
 _BLANK_LINES = re.compile(r"\n{3,}")
+# PDFium reports a word hyphenated across a line break with U+FFFE where the hyphen
+# was ("Aug\ufffemented"). Left in, it splits the word for both BM25 and embeddings.
+_SOFT_HYPHEN = re.compile("\ufffe[ \t]*(?:\r?\n)?")
 
 
 class DocumentError(ValueError):
@@ -22,6 +25,7 @@ class DocumentError(ValueError):
 
 
 def clean_text(text: str) -> str:
+    text = _SOFT_HYPHEN.sub("", text)
     text = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
     text = _WHITESPACE.sub(" ", text)
     return _BLANK_LINES.sub("\n\n", text).strip()
