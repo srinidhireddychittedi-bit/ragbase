@@ -31,9 +31,19 @@ repository. To run the API, also set `RAGBASE_API_KEY`.
    RagBase reads them.
 4. Deploy. Streamlit Cloud installs `requirements.txt` (which installs RagBase itself
    through `-e .`) and uses the upload limit in `.streamlit/config.toml`.
+5. Open the app, upload a PDF and ask a question. The first upload downloads the
+   embedding and reranking models (97 MB), so it takes longer than later ones.
+6. Put the app's URL in the README's **Live demo** line.
 
 The file system is temporary: uploads, the index and the database are lost whenever
 the app restarts or is redeployed. That suits a demo; use Render or Fly.io to keep data.
+
+**What was checked:** a fresh clone, installed only from `requirements.txt` into a new
+Python 3.11 environment and started with no `.env`, no cached models and only
+`GROQ_API_KEY` set. It downloaded the models on first use, indexed a NIST PDF and
+answered from it with Groq. CI's Docker job installs the same pinned
+`requirements.txt` on Python 3.12 (Debian), as Streamlit Cloud does. A log line warning
+about unauthenticated Hugging Face downloads is harmless.
 
 ## Render
 
