@@ -163,6 +163,17 @@ def test_citations_to_missing_sources_are_dropped():
     assert result.dropped_citations == [7]
 
 
+def test_full_width_citation_markers_are_normalised():
+    # gpt-oss writes 【1】 instead of [1]; out-of-range ones must still be caught.
+    answer = answer_with(
+        [Citation(source_id=1, file="a.pdf", page=2, quote="They eat krill.")],
+        text="Krill 【1】 and fish【 9 】.",
+    )
+    result = validate_answer(answer, DOCS)
+    assert result.answer.answer == "Krill [1] and fish[9]."
+    assert result.dropped_citations == [9]
+
+
 def test_file_and_page_come_from_the_source_not_the_model():
     answer = answer_with([Citation(source_id=2, file="wrong.pdf", page=99, quote="humps")])
     [citation] = validate_answer(answer, DOCS).answer.citations

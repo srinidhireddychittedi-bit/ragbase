@@ -56,6 +56,8 @@ MALFORMED = "Sorry, I couldn't produce a reliable answer. Please try rephrasing 
 # conversation can't overflow the model's context window.
 MAX_HISTORY_MESSAGE_CHARS = 2000
 _CITATION = re.compile(r"\[(\d+)\]")
+# Some models (e.g. gpt-oss) write citations as 【2】 instead of [2].
+_ALT_CITATION = re.compile(r"【\s*(\d+)\s*】")
 _SPACES = re.compile(r"\s+")
 
 
@@ -150,12 +152,15 @@ def validate_answer(answer: Answer, sources: Sequence[Document]) -> QAResult:
             )
         )
     # Inline [n] markers in the text can be wrong even when `citations` is fine.
-    dropped.extend(n for n in invalid_citations(answer.answer, len(sources)) if n not in dropped)
+    text = _ALT_CITATION.sub(r"[\1]", answer.answer)
+    dropped.extend(n for n in invalid_citations(text, len(sources)) if n not in dropped)
 
     confidence = answer.confidence
     if answer.answerable and not citations:
         confidence = "low"
-    checked = answer.model_copy(update={"citations": citations, "confidence": confidence})
+    checked = answer.model_copy(
+        update={"answer": text, "citations": citations, "confidence": confidence}
+    )
     return QAResult(
         answer=checked,
         sources=list(sources),
