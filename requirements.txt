@@ -1,0 +1,13 @@
+# Used by Streamlit Community Cloud and plain `pip install -r requirements.txt`.
+# Versions below were tested together; pyproject.toml holds the looser ranges.
+fastembed==0.9.1
+flashrank==0.2.10
+langchain-core==1.9.1
+langchain-groq==1.2.1
+langchain-ollama==1.2.0
+langchain-text-splitters==1.2.0
+pydantic-settings==2.16.4
+pypdfium2==5.15.2
+qdrant-client==1.20.0
+streamlit==1.68.0
+-e .
