@@ -21,3 +21,25 @@ jobs:
       - run: ruff check .
       - run: ruff format --check .
       - run: pytest -q
+
+  # Retrieval quality gate: indexes the eval corpus with the real local models
+  # (no LLM involved) and fails if the default pipeline's recall@4 drops below 0.9.
+  retrieval-eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - uses: actions/cache@v4
+        with:
+          path: .ragbase/models
+          key: eval-models-${{ hashFiles('src/ragbase/config.py') }}
+      - run: pip install -e ".[dev]"
+      - run: python -m evals.run_eval --fail-under 0.9 --output-dir eval-output
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: retrieval-eval
+          path: eval-output
