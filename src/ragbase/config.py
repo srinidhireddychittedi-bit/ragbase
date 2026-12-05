@@ -52,6 +52,13 @@ class Settings(BaseSettings):
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tokens: int = Field(default=2048, gt=0)
     request_timeout: float = Field(default=120.0, gt=0, description="Seconds per LLM call.")
+    llm_max_retries: int = Field(
+        default=2,
+        ge=0,
+        le=10,
+        description="Retries with backoff for failed LLM calls: rate limits and server "
+        "errors on Groq, connection failures on Ollama.",
+    )
 
     # --- Ingestion -----------------------------------------------------------
     embedding_model: str = Field(default="BAAI/bge-small-en-v1.5", min_length=1)
@@ -93,6 +100,7 @@ class Settings(BaseSettings):
     api_key: SecretStr | None = Field(
         default=None, description="Required in the X-API-Key header for write endpoints."
     )
+    max_upload_files: int = Field(default=20, gt=0, description="Files per upload.")
     log_level: str = Field(default="INFO", pattern=r"(?i)^(DEBUG|INFO|WARNING|ERROR)$")
     log_format: Literal["text", "json"] = "text"
     history_messages: int = Field(default=6, ge=0)

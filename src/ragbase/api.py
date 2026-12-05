@@ -20,6 +20,7 @@ from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -34,7 +35,9 @@ from ragbase.service import NotFoundError, RagService
 
 logger = logging.getLogger(__name__)
 
-# Starlette renamed the 422 constant between versions; a literal avoids depending on either.
+# Starlette renamed the 413 and 422 constants between versions; literals avoid
+# depending on either name.
+TOO_LARGE = 413
 UNPROCESSABLE = 422
 
 
@@ -191,12 +194,17 @@ app = FastAPI(
 )
 
 
+_MULTIPART_OVERHEAD = 1024 * 1024
+
+
 @app.middleware("http")
 async def request_id_and_logging(request: Request, call_next):
-    """Assign a request ID and log one line per request."""
+    """Assign a request ID, reject oversized uploads early, and log one line per request."""
     with request_context(request.headers.get("x-request-id")) as request_id:
         start = time.perf_counter()
-        response = await call_next(request)
+        response = _reject_oversized_upload(request)
+        if response is None:
+            response = await call_next(request)
         response.headers["X-Request-ID"] = request_id
         logger.info(
             "%s %s %d",
@@ -211,6 +219,31 @@ async def request_id_and_logging(request: Request, call_next):
             },
         )
         return response
+
+
+def _reject_oversized_upload(request: Request) -> JSONResponse | None:
+    """Refuse an upload from its Content-Length header, before the body is read.
+
+    The per-file limit is enforced again in the endpoint, which also covers requests
+    without a Content-Length header.
+    """
+    if request.method != "POST" or request.url.path != "/documents":
+        return None
+    settings = get_service().settings
+    limit = settings.max_upload_files * settings.max_upload_bytes + _MULTIPART_OVERHEAD
+    try:
+        length = int(request.headers.get("content-length", "0"))
+    except ValueError:
+        return None
+    if length <= limit:
+        return None
+    return JSONResponse(
+        {
+            "detail": f"Upload too large: at most {settings.max_upload_files} files of "
+            f"{settings.max_upload_mb:g} MB each."
+        },
+        status_code=TOO_LARGE,
+    )
 
 
 @app.get("/health", response_model=HealthOut, tags=["meta"])
@@ -256,8 +289,24 @@ def list_documents(service: Service) -> list[DocumentOut]:
 def upload_documents(
     service: Service, files: Annotated[list[UploadFile], File(description="PDF files")]
 ) -> UploadResponse:
-    uploads = [(f.filename or "document.pdf", f.file.read()) for f in files]
+    limits = service.settings
+    if len(files) > limits.max_upload_files:
+        raise HTTPException(
+            TOO_LARGE,
+            f"Too many files: at most {limits.max_upload_files} per request.",
+        )
+    uploads, oversized = [], []
+    for f in files:
+        name = f.filename or "document.pdf"
+        # Read at most one byte past the limit: enough to know a file is too large
+        # without loading all of it into memory.
+        data = f.file.read(limits.max_upload_bytes + 1)
+        if len(data) > limits.max_upload_bytes:
+            oversized.append(f"'{name}' is larger than the {limits.max_upload_mb:g} MB limit.")
+        else:
+            uploads.append((name, data))
     stored, problems = service.save_uploads(uploads)
+    problems = oversized + problems
     if not stored:
         raise HTTPException(UNPROCESSABLE, {"problems": problems})
     try:

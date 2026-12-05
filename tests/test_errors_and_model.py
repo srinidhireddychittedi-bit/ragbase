@@ -54,3 +54,14 @@ def test_groq_client_has_timeout_and_retries():
     llm = create_llm(settings)
     assert llm.request_timeout == 9
     assert llm.max_retries == 2
+
+
+def test_retries_follow_the_setting(monkeypatch):
+    groq_llm = create_llm(
+        Settings(_env_file=None, groq_api_key=SecretStr("test-key"), llm_max_retries=5)
+    )
+    assert groq_llm.max_retries == 5
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    ollama_llm = create_llm(Settings(_env_file=None, llm_max_retries=3))
+    assert ollama_llm.sync_client_kwargs["transport"]._pool._retries == 3
+    assert ollama_llm.async_client_kwargs["transport"]._pool._retries == 3

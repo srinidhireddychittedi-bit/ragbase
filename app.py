@@ -142,6 +142,9 @@ def main() -> None:
         st.stop()
 
     service = get_service(settings)
+    if len(uploaded) > settings.max_upload_files:
+        st.error(f"Upload at most {settings.max_upload_files} files at a time.")
+        st.stop()
     stored, problems = service.save_uploads((f.name, f.getvalue()) for f in uploaded)
     for problem in problems:
         st.warning(problem)

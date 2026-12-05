@@ -196,3 +196,24 @@ def test_request_ids_are_echoed_or_generated(client):
     )
     generated = client.get("/health", headers={"X-Request-ID": "bad id!"}).headers["X-Request-ID"]
     assert generated != "bad id!" and len(generated) == 32
+
+
+def test_upload_limits(tmp_path, pdf_bytes):
+    settings = make_settings(tmp_path, max_upload_mb=0.01, max_upload_files=2)  # 10 KB
+    with make_client(settings, fake_model()) as client:
+        too_many = [("files", (f"{i}.pdf", pdf_bytes, "application/pdf")) for i in range(3)]
+        many = client.post("/documents", headers=KEY, files=too_many)
+        big = b"%PDF-" + b"0" * 20_000
+        large = client.post(
+            "/documents", headers=KEY, files=[("files", ("big.pdf", big, "application/pdf"))]
+        )
+        huge = client.post(
+            "/documents",
+            headers={**KEY, "Content-Length": str(10**9)},
+            content=b"x",
+        )
+    app.state.service = None
+    assert many.status_code == 413
+    assert large.status_code == 422
+    assert "larger than the 0.01 MB limit" in str(large.json())
+    assert huge.status_code == 413

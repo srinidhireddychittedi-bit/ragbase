@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import httpx
 from langchain_core.language_models import BaseChatModel
 
 from ragbase.config import LLMProvider, Settings
@@ -20,7 +21,9 @@ def create_llm(settings: Settings) -> BaseChatModel:
             temperature=settings.temperature,
             max_tokens=settings.max_tokens,
             timeout=settings.request_timeout,
-            max_retries=2,
+            # The Groq SDK retries 429s, 5xx and connection errors with exponential
+            # backoff and jitter, and honours the server's Retry-After header.
+            max_retries=settings.llm_max_retries,
         )
 
     from langchain_ollama import ChatOllama
@@ -33,6 +36,12 @@ def create_llm(settings: Settings) -> BaseChatModel:
         keep_alive="1h",
         # Without a timeout a stuck Ollama server would hang the UI forever.
         client_kwargs={"timeout": settings.request_timeout},
+        # Retry failed connections (e.g. Ollama still starting) with backoff. Timeouts
+        # aren't retried: a local model that timed out would most likely time out again.
+        sync_client_kwargs={"transport": httpx.HTTPTransport(retries=settings.llm_max_retries)},
+        async_client_kwargs={
+            "transport": httpx.AsyncHTTPTransport(retries=settings.llm_max_retries)
+        },
     )
 
 
