@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import random
 from pathlib import Path
 
 import streamlit as st
+from pydantic import ValidationError
 
-from ragbase.chain import QAChain, format_source
-from ragbase.config import get_settings
+from ragbase.chain import QAChain, format_source, invalid_citations
+from ragbase.config import Settings, get_settings
+from ragbase.errors import friendly_error
+from ragbase.ingestor import DocumentError, IngestResult
 from ragbase.model import describe_llm
 from ragbase.pipeline import build_chain
-from ragbase.uploader import save_upload
+from ragbase.uploader import store_uploads
 
 LOADING_MESSAGES = [
     "Calculating your answer through multiverse...",
@@ -28,17 +32,20 @@ LOADING_MESSAGES = [
 GREETING = "Hi! What do you want to know about your documents?"
 AVATARS = {"assistant": "🐧", "user": "🧑"}
 
-settings = get_settings()
+logger = logging.getLogger("ragbase.app")
 
 
 @st.cache_resource(show_spinner=False, max_entries=8)
-def load_chain(files: tuple[tuple[str, str], ...]) -> QAChain:
+def load_chain(
+    files: tuple[tuple[str, str, str], ...], _settings: Settings
+) -> tuple[QAChain, IngestResult]:
     """Build (and cache) a chain for a set of stored files.
 
-    ``files`` holds ``(path, display_name)`` pairs. Paths are content-addressed,
-    so re-uploading the same PDFs reuses the existing index.
+    ``files`` holds ``(sha256, path, display_name)`` triples, so the cache key is
+    the content of the documents: re-uploading the same PDFs reuses the index.
+    The leading underscore tells Streamlit not to hash ``_settings``.
     """
-    return build_chain([(Path(path), name) for path, name in files], settings)
+    return build_chain([(Path(path), name) for _, path, name in files], _settings)
 
 
 def reset_conversation() -> None:
@@ -54,12 +61,13 @@ def render_sources(sources: list[dict]) -> None:
             st.caption(source["content"])
 
 
-def sidebar() -> list:
+def sidebar(settings: Settings) -> list:
     with st.sidebar:
         st.header("🐧 RagBase")
         st.caption("Private chat with your documents")
         uploaded = st.file_uploader("Upload PDF files", type=["pdf"], accept_multiple_files=True)
-        st.button("New conversation", on_click=reset_conversation, use_container_width=True)
+        st.caption(f"Up to {settings.max_upload_mb:.0f} MB and {settings.max_pages} pages per file")
+        st.button("New conversation", on_click=reset_conversation, width="stretch")
         st.divider()
         st.caption(f"Model: {describe_llm(settings)}")
         st.caption(f"Embeddings: {settings.embedding_model}")
@@ -68,27 +76,62 @@ def sidebar() -> list:
     return uploaded or []
 
 
+def load_settings() -> Settings:
+    try:
+        return get_settings()
+    except ValidationError as error:
+        problems = "\n".join(
+            f"- `{'.'.join(map(str, e['loc'])) or 'settings'}`: {e['msg']}" for e in error.errors()
+        )
+        st.error(f"RagBase is misconfigured. Fix these settings in `.env`:\n\n{problems}")
+        st.stop()
+
+
 def main() -> None:
     st.set_page_config(page_title="RagBase", page_icon="🐧", layout="centered")
+    settings = load_settings()
 
     if "messages" not in st.session_state:
         reset_conversation()
 
-    uploaded = sidebar()
+    uploaded = sidebar(settings)
     if not uploaded:
         st.title("RagBase")
         st.subheader("Get answers from your documents")
         st.info("Upload one or more PDF files in the sidebar to get started.")
         st.stop()
 
-    stored = [save_upload(f.name, f.getvalue(), settings.uploads_dir) for f in uploaded]
-    key = tuple(sorted((str(s.path), s.name) for s in stored))
+    stored, problems = store_uploads(
+        ((f.name, f.getvalue()) for f in uploaded), settings.uploads_dir, settings.max_upload_bytes
+    )
+    for problem in problems:
+        st.warning(problem)
+    if not stored:
+        st.stop()
+
+    key = tuple(sorted((s.sha256, str(s.path), s.name) for s in stored))
+    # A new set of documents starts a new conversation: old answers and their
+    # citations refer to documents that are no longer loaded.
+    if st.session_state.get("documents_key") != key:
+        st.session_state.documents_key = key
+        reset_conversation()
+
     try:
         with st.spinner(f"Analyzing {len(stored)} document(s)..."):
-            chain = load_chain(key)
-    except ValueError as error:
+            chain, ingest = load_chain(key, settings)
+    except DocumentError as error:
         st.error(str(error))
         st.stop()
+    except Exception:
+        logger.exception("Failed to index documents")
+        st.error(
+            "Could not index the documents. The embedding or reranking model may have "
+            "failed to download; check your internet connection and try again."
+        )
+        st.stop()
+    if ingest.files_without_text:
+        names = ", ".join(ingest.files_without_text)
+        st.warning(f"No text found in {names} (scanned PDFs need OCR). They were skipped.")
 
     for message in st.session_state.messages:
         with st.chat_message(message["role"], avatar=AVATARS[message["role"]]):
@@ -100,11 +143,11 @@ def main() -> None:
         st.warning("You have reached the conversation limit. Start a new conversation.")
         st.stop()
 
-    question = st.chat_input("Ask your question here")
+    question = (st.chat_input("Ask your question here") or "").strip()
     if not question:
         return
 
-    history = list(st.session_state.messages)
+    history = list(st.session_state.messages[1:])  # without the greeting
     st.session_state.messages.append({"role": "user", "content": question})
     with st.chat_message("user", avatar=AVATARS["user"]):
         st.markdown(question)
@@ -112,16 +155,22 @@ def main() -> None:
     with st.chat_message("assistant", avatar=AVATARS["assistant"]):
         try:
             with st.status(random.choice(LOADING_MESSAGES), state="running") as status:
-                answer = chain.stream(question, history=history[1:])
-                status.update(label="Found relevant passages", state="complete")
+                answer = chain.stream(question, history=history)
+                label = f"Found {len(answer.sources)} relevant passage(s)"
+                status.update(label=label, state="complete")
             text = st.write_stream(answer.tokens)
-        except Exception as error:  # surface LLM/connection problems in the UI
-            st.error(f"Could not get an answer: {error}")
-            st.session_state.messages.pop()
+        except Exception as error:
+            logger.exception("Failed to answer question")
+            st.error(friendly_error(error, settings))
+            st.session_state.messages.pop()  # let the user ask again
             st.stop()
         sources = [
             {"label": format_source(doc), "content": doc.page_content} for doc in answer.sources
         ]
+        bad = invalid_citations(text, len(sources))
+        if bad:
+            cited = ", ".join(f"[{n}]" for n in bad)
+            st.caption(f"⚠️ The answer cites {cited}, which is not among the sources below.")
         render_sources(sources)
 
     st.session_state.messages.append({"role": "assistant", "content": text, "sources": sources})
