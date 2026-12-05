@@ -18,6 +18,10 @@ machine unless you choose Groq.
 - Says "not in your documents" (`answerable=false`) instead of guessing
 - Optional agent mode: a small tool-calling loop (search, read a page, list or summarize
   documents; max 5 calls) with every tool call shown in the UI
+- REST API (FastAPI) next to the chat UI, both on one shared service layer: upload documents,
+  ask questions, read conversations, send feedback, view usage stats
+- Conversations, messages, thumbs up/down feedback and a query log are stored in SQLite
+  (or Postgres, by changing one URL) through SQLAlchemy 2.0
 - Runs fully locally: Ollama for the LLM, FastEmbed for embeddings, FlashRank for reranking
 - Optional Groq API for fast hosted inference (used automatically when `GROQ_API_KEY` is set)
 - Persistent index keyed by file content hash: restarts and re-uploads never re-embed
@@ -50,6 +54,21 @@ streamlit run app.py
 ```
 
 Open http://localhost:8501, upload your PDFs in the sidebar and start asking questions.
+
+### REST API (optional)
+
+Set an API key (write endpoints stay disabled without one) and start the server:
+
+```sh
+export RAGBASE_API_KEY=change-me
+uvicorn ragbase.api:app --port 8000
+```
+
+Interactive docs are at http://localhost:8000/docs. See the [API reference](#rest-api) below.
+
+The on-disk vector index can only be opened by one process at a time. To run the UI and
+the API together, start a Qdrant server (`docker run -p 6333:6333 qdrant/qdrant`) and set
+`RAGBASE_QDRANT_URL=http://localhost:6333` for both.
 
 ### Use Groq instead of Ollama (optional)
 
@@ -99,6 +118,10 @@ summarize_document (max 5 calls); the passages it saw go to the same answer gene
 | `src/ragbase/agent.py` | Agent mode: tools and a hand-written tool-calling loop |
 | `src/ragbase/presentation.py` | Turns a result into a JSON-serialisable chat message |
 | `src/ragbase/pipeline.py` | Wires everything together |
+| `src/ragbase/db.py` | SQLAlchemy tables and engine setup |
+| `src/ragbase/repository.py` | All SQL: documents, conversations, feedback, query log, stats |
+| `src/ragbase/service.py` | `RagService`: the use cases shared by the UI and the API |
+| `src/ragbase/api.py` | FastAPI app |
 | `app.py` | Streamlit UI |
 
 ## Configuration
@@ -128,7 +151,62 @@ Set any of these in the environment or in `.env` (see [`.env.example`](.env.exam
 | `RAGBASE_HISTORY_MESSAGES` | `6` | Previous messages sent with each question |
 | `RAGBASE_CONVERSATION_MESSAGES_LIMIT` | `0` | Max messages per conversation (0 = no limit) |
 | `RAGBASE_PERSIST_INDEX` | `true` | Keep the vector index on disk across restarts |
-| `RAGBASE_DATA_DIR` | `.ragbase` | Where uploads, the index and downloaded models are stored |
+| `RAGBASE_DATA_DIR` | `.ragbase` | Where uploads, the index, the database and downloaded models are stored |
+| `RAGBASE_QDRANT_URL` | | Use a Qdrant server instead of the on-disk index (needed to run UI and API together) |
+| `RAGBASE_DATABASE_URL` | `sqlite:///<data dir>/ragbase.db` | Any SQLAlchemy URL, e.g. `postgresql+psycopg://user:pass@host/db` (install the driver) |
+| `RAGBASE_API_KEY` | | Key for the API's write and admin endpoints (`X-API-Key` header); unset = disabled |
+
+## REST API
+
+Endpoints marked 🔑 need the `X-API-Key` header. Full schemas are in `/docs`.
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/health` | Database and vector store status |
+| `GET` | `/documents` | List indexed documents |
+| `POST` | `/documents` 🔑 | Upload PDFs (multipart `files`); indexes them; `201` |
+| `POST` | `/ask` 🔑 | `{"question", "conversation_id"?, "document_ids"?, "agent"?}` → structured `Answer`, sources, latency |
+| `GET` | `/conversations/{id}` | All messages of a conversation, with answer details and ratings |
+| `POST` | `/feedback` 🔑 | `{"message_id", "rating": "up" \| "down", "comment"?}`; `204` |
+| `GET` | `/admin/stats` 🔑 | Questions per day, average latency, thumbs-up rate, most-asked documents |
+
+```sh
+curl -H "X-API-Key: $RAGBASE_API_KEY" -F files=@manual.pdf localhost:8000/documents
+curl -H "X-API-Key: $RAGBASE_API_KEY" -H "Content-Type: application/json" \
+     -d '{"question": "What is the warranty period?"}' localhost:8000/ask
+```
+
+Errors: `401` bad or missing key, `404` unknown conversation / document / message,
+`409` no documents uploaded yet, `422` invalid input or unusable PDF, `502` the LLM failed
+(the message says how to fix it), `503` no API key configured.
+
+Conversation IDs are random UUIDs, since reading a conversation needs no key.
+
+## Database schema
+
+```
+documents ─┬─< chunks ─────────────< query_log_chunks >── query_log
+           │   (id = Qdrant point id)   (rank)              │ question, latency_ms, model
+           │                                                │
+conversations ─< messages ─┬─ answer_feedback (one per message, rating ±1)
+                (payload:  └───────────────────────────────<┘ query_log.message_id
+                 structured answer)
+```
+
+| Table | Key columns |
+| --- | --- |
+| `documents` | `file_hash` (unique), `filename`, `pages`, `storage_path`, `uploaded_at` |
+| `chunks` | `id` (same UUID as the Qdrant point), `document_id` → documents, `page`, `chunk_index`, `text_hash` |
+| `conversations` | `id` (UUID), `created_at` |
+| `messages` | `conversation_id` → conversations, `role` (user/assistant), `content`, `payload` (JSON), `created_at` |
+| `answer_feedback` | `message_id` → messages (unique), `rating` (−1 or 1), `comment` |
+| `query_log` | `question`, `latency_ms`, `model`, `message_id` → messages, `created_at` |
+| `query_log_chunks` | `query_id` → query_log, `chunk_id` → chunks, `rank` |
+
+Foreign keys cascade on delete, and the columns used for lookups are indexed. The chunks a
+query retrieved are stored in a link table rather than a JSON list, so "most-asked
+documents" is a plain join that works the same on SQLite and Postgres. Tables are created
+on startup; a deployment that changes the schema over time should add Alembic migrations.
 
 ## Development
 
@@ -149,6 +227,8 @@ CI runs the same checks on Python 3.11–3.13 for every push and pull request.
 - [FlashRank](https://github.com/PrithivirajDamodaran/FlashRank) - fast reranking
 - [FastEmbed](https://qdrant.github.io/fastembed/) - lightweight local embeddings
 - [Streamlit](https://streamlit.io/) - chat UI
+- [FastAPI](https://fastapi.tiangolo.com/) - REST API
+- [SQLAlchemy](https://www.sqlalchemy.org/) - SQLite / Postgres storage
 - [PDFium](https://pdfium.googlesource.com/pdfium/) via pypdfium2 - PDF text extraction
 
 ## Credits
