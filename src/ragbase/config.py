@@ -23,6 +23,11 @@ class LLMProvider(str, Enum):
     GROQ = "groq"
 
 
+class RetrievalMode(str, Enum):
+    VECTOR = "vector"
+    HYBRID = "hybrid"
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="RAGBASE_",
@@ -55,6 +60,8 @@ class Settings(BaseSettings):
     max_pages: int = Field(default=500, gt=0)
 
     # --- Retrieval -----------------------------------------------------------
+    retrieval_mode: RetrievalMode = RetrievalMode.HYBRID
+    rrf_k: int = Field(default=60, gt=0)
     retriever_k: int = Field(default=8, gt=0)
     rerank_enabled: bool = True
     reranker_model: str = "ms-marco-MiniLM-L-12-v2"

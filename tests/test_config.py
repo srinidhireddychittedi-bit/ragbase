@@ -65,3 +65,14 @@ def test_env_example_does_not_enable_groq(monkeypatch):
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     env_example = Path(__file__).parents[1] / ".env.example"
     assert Settings(_env_file=env_example).resolved_provider is LLMProvider.OLLAMA
+
+
+def test_retrieval_mode(monkeypatch):
+    from ragbase.config import RetrievalMode
+
+    assert Settings(_env_file=None).retrieval_mode is RetrievalMode.HYBRID
+    monkeypatch.setenv("RAGBASE_RETRIEVAL_MODE", "vector")
+    assert Settings(_env_file=None).retrieval_mode is RetrievalMode.VECTOR
+    monkeypatch.setenv("RAGBASE_RETRIEVAL_MODE", "keyword")
+    with pytest.raises(ValidationError, match="retrieval_mode"):
+        Settings(_env_file=None)

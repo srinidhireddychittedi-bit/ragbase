@@ -32,6 +32,45 @@ class VectorSearcher:
         return self.store.search(query, k=k, file_hashes=self.file_hashes)
 
 
+def reciprocal_rank_fusion(result_lists: list[list[Document]], k: int = 60) -> list[Document]:
+    """Merge ranked lists with Reciprocal Rank Fusion (Cormack et al., 2009).
+
+    Each document scores sum(1 / (k + rank)) over the lists it appears in. Only
+    ranks are used, so BM25 scores and cosine similarities, which live on
+    incomparable scales, never need to be normalised. k=60 is the value from the
+    paper; it damps the advantage of being ranked first in a single list.
+    """
+    scores: dict[str, float] = {}
+    documents: dict[str, Document] = {}
+    for results in result_lists:
+        for rank, doc in enumerate(results, start=1):
+            # Chunks come from the same store, so their IDs identify duplicates.
+            key = doc.metadata.get("chunk_id") or doc.page_content
+            scores[key] = scores.get(key, 0.0) + 1.0 / (k + rank)
+            documents.setdefault(key, doc)
+    ranked = sorted(scores, key=scores.__getitem__, reverse=True)
+    return [
+        Document(
+            page_content=documents[key].page_content,
+            metadata={**documents[key].metadata, "rrf_score": scores[key]},
+        )
+        for key in ranked
+    ]
+
+
+class HybridSearcher:
+    """Run several searchers (e.g. vector + BM25) and fuse their rankings with RRF."""
+
+    def __init__(self, searchers: list[Searcher], rrf_k: int = 60) -> None:
+        self.searchers = searchers
+        self.rrf_k = rrf_k
+
+    def search(self, query: str, k: int) -> list[Document]:
+        # Each searcher contributes its own top-k; fusion then picks the overall top-k.
+        results = [searcher.search(query, k) for searcher in self.searchers]
+        return reciprocal_rank_fusion(results, k=self.rrf_k)[:k]
+
+
 class Reranker(Protocol):
     def rerank(self, query: str, documents: list[Document], top_n: int) -> list[Document]: ...
 

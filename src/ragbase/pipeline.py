@@ -4,12 +4,20 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
+from ragbase.bm25 import BM25Index
 from ragbase.chain import QAChain
-from ragbase.config import Settings
+from ragbase.config import RetrievalMode, Settings
 from ragbase.embeddings import FastEmbedder
 from ragbase.ingestor import Ingestor, IngestResult
 from ragbase.model import create_llm
-from ragbase.retriever import FlashRankReranker, LLMRelevanceFilter, Retriever, VectorSearcher
+from ragbase.retriever import (
+    FlashRankReranker,
+    HybridSearcher,
+    LLMRelevanceFilter,
+    Retriever,
+    Searcher,
+    VectorSearcher,
+)
 from ragbase.uploader import StoredFile
 from ragbase.vector_store import VectorStore, collection_name
 
@@ -26,6 +34,16 @@ def create_store(settings: Settings) -> VectorStore:
     )
 
 
+def create_searcher(store: VectorStore, file_hashes: list[str], settings: Settings) -> Searcher:
+    vector = VectorSearcher(store, file_hashes)
+    if settings.retrieval_mode is RetrievalMode.VECTOR:
+        return vector
+    # The BM25 index is rebuilt from the stored chunks for this set of files; it
+    # takes milliseconds for a few thousand chunks, so it isn't persisted.
+    keyword = BM25Index(store.documents(file_hashes))
+    return HybridSearcher([vector, keyword], rrf_k=settings.rrf_k)
+
+
 def build_chain(
     files: Iterable[StoredFile], settings: Settings, store: VectorStore
 ) -> tuple[QAChain, IngestResult]:
@@ -36,7 +54,7 @@ def build_chain(
     result = ingestor.ingest(files)
     llm = create_llm(settings)
     retriever = Retriever(
-        VectorSearcher(store, result.file_hashes),
+        create_searcher(store, result.file_hashes, settings),
         k=settings.retriever_k,
         reranker=(
             FlashRankReranker(settings.reranker_model, cache_dir=settings.models_dir)
