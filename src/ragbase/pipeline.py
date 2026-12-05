@@ -3,28 +3,40 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from pathlib import Path
 
 from ragbase.chain import QAChain
 from ragbase.config import Settings
 from ragbase.embeddings import FastEmbedder
 from ragbase.ingestor import Ingestor, IngestResult
 from ragbase.model import create_llm
-from ragbase.retriever import FlashRankReranker, LLMRelevanceFilter, Retriever
+from ragbase.retriever import FlashRankReranker, LLMRelevanceFilter, Retriever, VectorSearcher
+from ragbase.uploader import StoredFile
+from ragbase.vector_store import VectorStore, collection_name
+
+
+def create_store(settings: Settings) -> VectorStore:
+    """The single vector store shared by every conversation in this process."""
+    embedder = FastEmbedder(settings.embedding_model, cache_dir=settings.models_dir)
+    return VectorStore(
+        embedder,
+        collection=collection_name(
+            settings.embedding_model, settings.chunk_size, settings.chunk_overlap
+        ),
+        path=settings.index_dir if settings.persist_index else None,
+    )
 
 
 def build_chain(
-    files: Iterable[tuple[Path, str]], settings: Settings
+    files: Iterable[StoredFile], settings: Settings, store: VectorStore
 ) -> tuple[QAChain, IngestResult]:
-    """Index ``(path, display_name)`` pairs and return the QA chain plus the ingest report."""
-    embedder = FastEmbedder(settings.embedding_model, cache_dir=settings.models_dir)
+    """Index any new files and return a QA chain scoped to exactly these files."""
     ingestor = Ingestor(
-        embedder, settings.chunk_size, settings.chunk_overlap, max_pages=settings.max_pages
+        store, settings.chunk_size, settings.chunk_overlap, max_pages=settings.max_pages
     )
     result = ingestor.ingest(files)
     llm = create_llm(settings)
     retriever = Retriever(
-        result.store,
+        VectorSearcher(store, result.file_hashes),
         k=settings.retriever_k,
         reranker=(
             FlashRankReranker(settings.reranker_model, cache_dir=settings.models_dir)

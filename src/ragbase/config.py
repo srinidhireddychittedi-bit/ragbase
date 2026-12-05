@@ -63,6 +63,10 @@ class Settings(BaseSettings):
 
     # --- Storage & UI --------------------------------------------------------
     data_dir: Path = Path(".ragbase")
+    persist_index: bool = Field(
+        default=True,
+        description="Keep the vector index on disk so restarts don't re-embed documents.",
+    )
     history_messages: int = Field(default=6, ge=0)
     conversation_messages_limit: int = Field(default=0, ge=0)
 
@@ -97,6 +101,10 @@ class Settings(BaseSettings):
     @property
     def uploads_dir(self) -> Path:
         return self.data_dir / "uploads"
+
+    @property
+    def index_dir(self) -> Path:
+        return self.data_dir / "index"
 
     @property
     def models_dir(self) -> Path:

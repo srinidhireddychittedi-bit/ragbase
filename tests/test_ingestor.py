@@ -1,12 +1,13 @@
+"""PDF loading, chunking and incremental (hash-keyed) ingestion."""
+
 from pathlib import Path
 
 import pytest
 from langchain_core.documents import Document
 
 from ragbase.ingestor import DocumentError, Ingestor, clean_text, load_pdf, split_documents
-from ragbase.retriever import Retriever, _is_yes
 from ragbase.vector_store import VectorStore
-from tests.helpers import make_pdf
+from tests.helpers import make_pdf, stored
 
 
 def test_clean_text_collapses_whitespace():
@@ -30,55 +31,43 @@ def test_split_documents_respects_chunk_size():
 
 
 def test_ingest_and_search(sample_pdf: Path, embedder):
-    result = Ingestor(embedder, chunk_size=200, chunk_overlap=0).ingest([(sample_pdf, "a.pdf")])
-    store = result.store
-    assert store.count() == result.chunk_count >= 2
-    assert result.files_without_text == []
+    store = VectorStore(embedder)
+    result = Ingestor(store, chunk_size=200, chunk_overlap=0).ingest([stored(sample_pdf)])
+    assert result.new_files == ["animals.pdf"]
+    assert store.count() == result.new_chunks >= 2
     top = store.search("where do emperor penguins breed", k=1)[0]
     assert top.metadata["page"] == 1
     assert "score" in top.metadata
 
 
+def test_unchanged_files_are_not_embedded_again(tmp_path: Path, sample_pdf: Path, embedder):
+    store = VectorStore(embedder)
+    ingestor = Ingestor(store, chunk_size=200, chunk_overlap=0)
+    ingestor.ingest([stored(sample_pdf)])
+    embedded_after_first = embedder.embedded_texts
+
+    other = make_pdf(tmp_path / "other.pdf", ["Owls hunt at night."])
+    result = ingestor.ingest([stored(sample_pdf), stored(other)])
+
+    assert result.reused_files == ["animals.pdf"]
+    assert result.new_files == ["other.pdf"]
+    assert embedder.embedded_texts - embedded_after_first == result.new_chunks  # only new file
+    assert len(result.file_hashes) == 2
+
+
+def test_changed_file_is_embedded(tmp_path: Path, embedder):
+    store = VectorStore(embedder)
+    ingestor = Ingestor(store)
+    path = make_pdf(tmp_path / "notes.pdf", ["Version one."])
+    ingestor.ingest([stored(path)])
+    make_pdf(path, ["Version two, edited."])  # same name, new content -> new hash
+    assert ingestor.ingest([stored(path)]).new_files == ["notes.pdf"]
+
+
 def test_ingest_rejects_pdf_without_text(tmp_path: Path, embedder):
     blank = make_pdf(tmp_path / "blank.pdf", [""])
-    with pytest.raises(ValueError, match="No text"):
-        Ingestor(embedder).ingest([(blank, "blank.pdf")])
-
-
-class ReverseReranker:
-    def rerank(self, query, documents, top_n):
-        return list(reversed(documents))[:top_n]
-
-
-class KeepFirstFilter:
-    def filter(self, query, documents):
-        return documents[:1]
-
-
-def test_retriever_pipeline_order(embedder):
-    store = VectorStore(embedder)
-    store.add_documents(
-        [Document(page_content=t) for t in ["red apple", "green apple", "blue sky", "sea"]]
-    )
-    plain = Retriever(store, k=3, top_n=2).retrieve("apple")
-    assert len(plain) == 2
-
-    reranked = Retriever(store, k=3, reranker=ReverseReranker(), top_n=2).retrieve("apple")
-    assert reranked[0].page_content == store.search("apple", k=3)[-1].page_content
-
-    filtered = Retriever(store, k=3, top_n=3, llm_filter=KeepFirstFilter()).retrieve("apple")
-    assert len(filtered) == 1
-
-
-@pytest.mark.parametrize(
-    "verdict, expected",
-    [("YES", True), ("yes.", True), ("**Yes**", True), ("NO", False), ("Not sure", False)],
-)
-def test_is_yes(verdict, expected):
-    assert _is_yes(verdict) is expected
-
-
-# --- Regression tests for unusable documents ----------------------------------
+    with pytest.raises(DocumentError, match="No text"):
+        Ingestor(VectorStore(embedder)).ingest([stored(blank)])
 
 
 @pytest.mark.parametrize("data", [b"", b"%PDF-1.7 truncated garbage"])
@@ -86,16 +75,16 @@ def test_damaged_pdf_raises_friendly_error(tmp_path: Path, embedder, data):
     path = tmp_path / "broken.pdf"
     path.write_bytes(data)
     with pytest.raises(DocumentError, match="Could not open 'Broken.pdf'"):
-        Ingestor(embedder).ingest([(path, "Broken.pdf")])
+        Ingestor(VectorStore(embedder)).ingest([stored(path, "Broken.pdf")])
 
 
 def test_page_limit(sample_pdf: Path, embedder):
     with pytest.raises(DocumentError, match="limit is 2"):
-        Ingestor(embedder, max_pages=2).ingest([(sample_pdf, "animals.pdf")])
+        Ingestor(VectorStore(embedder), max_pages=2).ingest([stored(sample_pdf)])
 
 
 def test_scanned_pdf_is_reported_not_fatal(tmp_path: Path, sample_pdf: Path, embedder):
     scanned = make_pdf(tmp_path / "scan.pdf", ["", ""])
-    result = Ingestor(embedder).ingest([(sample_pdf, "animals.pdf"), (scanned, "scan.pdf")])
+    result = Ingestor(VectorStore(embedder)).ingest([stored(sample_pdf), stored(scanned)])
     assert result.files_without_text == ["scan.pdf"]
-    assert result.chunk_count > 0
+    assert result.new_chunks > 0

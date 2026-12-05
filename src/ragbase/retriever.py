@@ -1,7 +1,11 @@
-"""Retrieval pipeline: vector search -> FlashRank rerank -> optional LLM relevance filter."""
+"""Retrieval pipeline: search -> FlashRank rerank -> optional LLM relevance filter.
+
+Each stage sits behind a small Protocol, so it can be swapped or tested on its own.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from pathlib import Path
 from typing import Protocol
 
@@ -11,6 +15,21 @@ from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 
 from ragbase.vector_store import VectorStore
+
+
+class Searcher(Protocol):
+    def search(self, query: str, k: int) -> list[Document]: ...
+
+
+class VectorSearcher:
+    """Semantic search over the chunks of a fixed set of files."""
+
+    def __init__(self, store: VectorStore, file_hashes: Collection[str] | None = None) -> None:
+        self.store = store
+        self.file_hashes = file_hashes
+
+    def search(self, query: str, k: int) -> list[Document]:
+        return self.store.search(query, k=k, file_hashes=self.file_hashes)
 
 
 class Reranker(Protocol):
@@ -83,20 +102,20 @@ def _is_yes(verdict: str) -> bool:
 class Retriever:
     def __init__(
         self,
-        store: VectorStore,
+        searcher: Searcher,
         k: int = 8,
         reranker: Reranker | None = None,
         top_n: int = 4,
         llm_filter: LLMRelevanceFilter | None = None,
     ) -> None:
-        self.store = store
+        self.searcher = searcher
         self.k = k
         self.reranker = reranker
         self.top_n = top_n
         self.llm_filter = llm_filter
 
     def retrieve(self, query: str) -> list[Document]:
-        documents = self.store.search(query, k=self.k)
+        documents = self.searcher.search(query, k=self.k)
         if self.reranker is not None:
             documents = self.reranker.rerank(query, documents, self.top_n)
         else:

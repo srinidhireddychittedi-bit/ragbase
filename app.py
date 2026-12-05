@@ -14,8 +14,9 @@ from ragbase.config import Settings, get_settings
 from ragbase.errors import friendly_error
 from ragbase.ingestor import DocumentError, IngestResult
 from ragbase.model import describe_llm
-from ragbase.pipeline import build_chain
-from ragbase.uploader import store_uploads
+from ragbase.pipeline import build_chain, create_store
+from ragbase.uploader import StoredFile, store_uploads
+from ragbase.vector_store import VectorStore
 
 LOADING_MESSAGES = [
     "Calculating your answer through multiverse...",
@@ -35,17 +36,24 @@ AVATARS = {"assistant": "🐧", "user": "🧑"}
 logger = logging.getLogger("ragbase.app")
 
 
+@st.cache_resource(show_spinner=False)
+def get_store(_settings: Settings) -> VectorStore:
+    """One vector store per process: a Qdrant path can only be opened once."""
+    return create_store(_settings)
+
+
 @st.cache_resource(show_spinner=False, max_entries=8)
 def load_chain(
-    files: tuple[tuple[str, str, str], ...], _settings: Settings
+    files: tuple[tuple[str, str, str], ...], _settings: Settings, _store: VectorStore
 ) -> tuple[QAChain, IngestResult]:
     """Build (and cache) a chain for a set of stored files.
 
     ``files`` holds ``(sha256, path, display_name)`` triples, so the cache key is
-    the content of the documents: re-uploading the same PDFs reuses the index.
-    The leading underscore tells Streamlit not to hash ``_settings``.
+    the content of the documents. Arguments starting with an underscore are not
+    hashed by Streamlit. Files already in the persistent index aren't re-embedded.
     """
-    return build_chain([(Path(path), name) for _, path, name in files], _settings)
+    stored = [StoredFile(name=name, path=Path(path), sha256=sha) for sha, path, name in files]
+    return build_chain(stored, _settings, _store)
 
 
 def reset_conversation() -> None:
@@ -118,7 +126,7 @@ def main() -> None:
 
     try:
         with st.spinner(f"Analyzing {len(stored)} document(s)..."):
-            chain, ingest = load_chain(key, settings)
+            chain, ingest = load_chain(key, settings, get_store(settings))
     except DocumentError as error:
         st.error(str(error))
         st.stop()
@@ -129,6 +137,11 @@ def main() -> None:
             "failed to download; check your internet connection and try again."
         )
         st.stop()
+    if ingest.reused_files:
+        st.caption(
+            f"Reused the existing index for {len(ingest.reused_files)} file(s); "
+            f"embedded {len(ingest.new_files)} new file(s)."
+        )
     if ingest.files_without_text:
         names = ", ".join(ingest.files_without_text)
         st.warning(f"No text found in {names} (scanned PDFs need OCR). They were skipped.")

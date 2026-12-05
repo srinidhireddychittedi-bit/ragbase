@@ -10,11 +10,16 @@ import math
 import re
 from pathlib import Path
 
+from ragbase.uploader import StoredFile
+
 
 class HashEmbedder:
     """Bag-of-words hashing embedder: similar words give similar vectors."""
 
     dimension = 64
+
+    def __init__(self) -> None:
+        self.embedded_texts = 0  # lets tests assert that nothing was re-embedded
 
     def _embed(self, text: str) -> list[float]:
         vector = [0.0] * self.dimension
@@ -25,6 +30,7 @@ class HashEmbedder:
         return [v / norm for v in vector]
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        self.embedded_texts += len(texts)
         return [self._embed(t) for t in texts]
 
     def embed_query(self, text: str) -> list[float]:
@@ -44,3 +50,9 @@ def make_pdf(path: Path, pages: list[str]) -> Path:
         pdf.showPage()
     pdf.save()
     return path
+
+
+def stored(path: Path, name: str | None = None) -> StoredFile:
+    """A StoredFile for a PDF on disk, as the uploader would produce it."""
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return StoredFile(name=name or path.name, path=path, sha256=digest)

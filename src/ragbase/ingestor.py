@@ -10,7 +10,7 @@ from pathlib import Path
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from ragbase.embeddings import Embedder
+from ragbase.uploader import StoredFile
 from ragbase.vector_store import VectorStore
 
 _WHITESPACE = re.compile(r"[ \t\f\v]+")
@@ -70,49 +70,58 @@ def split_documents(
     )
     chunks = splitter.split_documents(list(documents))
     for i, chunk in enumerate(chunks):
-        chunk.metadata["chunk"] = i
+        chunk.metadata["chunk"] = i  # position within the file, used for chunk IDs
     return chunks
 
 
 @dataclass
 class IngestResult:
-    store: VectorStore
-    chunk_count: int
+    file_hashes: list[str]
+    """Hashes of the files that have text in the index (new and previously indexed)."""
+    new_files: list[str] = field(default_factory=list)
+    """Files embedded during this call."""
+    reused_files: list[str] = field(default_factory=list)
+    """Files whose content was already indexed, so nothing was embedded."""
     files_without_text: list[str] = field(default_factory=list)
     """Files that opened fine but had no extractable text (usually scanned PDFs)."""
+    new_chunks: int = 0
 
 
 class Ingestor:
     def __init__(
         self,
-        embedder: Embedder,
+        store: VectorStore,
         chunk_size: int = 1024,
         chunk_overlap: int = 128,
         max_pages: int = 500,
     ):
-        self.embedder = embedder
+        self.store = store
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
         self.max_pages = max_pages
 
-    def ingest(self, files: Iterable[tuple[Path, str]]) -> IngestResult:
-        """Ingest ``(path, display_name)`` pairs.
+    def ingest(self, files: Iterable[StoredFile]) -> IngestResult:
+        """Make sure every file is in the index, embedding only new content.
 
-        Raises DocumentError if a file can't be opened, or if no file has any text.
+        Raises DocumentError if a file can't be opened, or if none of the files has text.
         Files without text are reported in the result rather than failing the batch.
         """
-        pages: list[Document] = []
-        without_text: list[str] = []
-        for path, name in files:
-            file_pages = load_pdf(path, source_name=name, max_pages=self.max_pages)
-            if not file_pages:
-                without_text.append(name)
-            pages.extend(file_pages)
-        if not pages:
+        result = IngestResult(file_hashes=[])
+        for file in files:
+            if self.store.has_file(file.sha256):
+                result.reused_files.append(file.name)
+                result.file_hashes.append(file.sha256)
+                continue
+            pages = load_pdf(file.path, source_name=file.name, max_pages=self.max_pages)
+            if not pages:
+                result.files_without_text.append(file.name)
+                continue
+            chunks = split_documents(pages, self.chunk_size, self.chunk_overlap)
+            result.new_chunks += self.store.add_file_chunks(file.sha256, chunks)
+            result.new_files.append(file.name)
+            result.file_hashes.append(file.sha256)
+        if not result.file_hashes:
             raise DocumentError(
                 "No text could be extracted. Scanned PDFs need OCR before they can be used."
             )
-        chunks = split_documents(pages, self.chunk_size, self.chunk_overlap)
-        store = VectorStore(self.embedder)
-        store.add_documents(chunks)
-        return IngestResult(store, len(chunks), without_text)
+        return result
