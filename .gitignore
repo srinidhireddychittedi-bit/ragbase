@@ -167,3 +167,6 @@ tmp
 # RagBase runtime data
 .ragbase/
 .ruff_cache/
+*.db
+*.db-wal
+*.db-shm

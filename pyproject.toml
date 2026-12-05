@@ -6,6 +6,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
+    "fastapi>=0.115",
     "fastembed>=0.4",
     "flashrank>=0.2.9",
     "groq>=0.11",
@@ -17,8 +18,11 @@ dependencies = [
     "ollama>=0.4",
     "pydantic-settings>=2.4",
     "pypdfium2>=4.30",
+    "python-multipart>=0.0.9",
     "qdrant-client>=1.12",
+    "sqlalchemy>=2.0",
     "streamlit>=1.50",
+    "uvicorn>=0.30",
 ]
 
 [project.optional-dependencies]
