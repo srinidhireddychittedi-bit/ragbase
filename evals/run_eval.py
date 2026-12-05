@@ -222,6 +222,13 @@ class Verdict(BaseModel):
     reason: str = Field(default="", description="One sentence explaining the verdict.")
 
 
+# Spelled out because some judge models ignore the JSON schema and invent field names
+# ("pass", "verdict"); naming the exact shape in the prompt avoids most of that.
+_REPLY_FORMAT = (
+    # (doubled braces: this text goes through the prompt template)
+    ' Reply with only this JSON object: {{"passed": true or false, "reason": "one sentence"}}.'
+)
+
 _CORRECTNESS = ChatPromptTemplate.from_messages(
     [
         (
@@ -231,7 +238,7 @@ _CORRECTNESS = ChatPromptTemplate.from_messages(
             "the question asks with the same facts as the reference (wording may differ; "
             "extra correct detail is fine, and reference details the question does not ask "
             "for are optional). passed=false if it contradicts the reference, misses "
-            "something the question asks for, or declines to answer.",
+            "something the question asks for, or declines to answer." + _REPLY_FORMAT,
         ),
         (
             "human",
@@ -246,7 +253,7 @@ _FAITHFULNESS = ChatPromptTemplate.from_messages(
             "system",
             "You check answers for hallucinations. passed=true only if every factual claim "
             "in the answer is supported by the passages. Ignore citation markers like [1]. "
-            "Do not use outside knowledge.",
+            "Do not use outside knowledge." + _REPLY_FORMAT,
         ),
         ("human", "Passages:\n{context}\n\nAnswer: {answer}"),
     ]
